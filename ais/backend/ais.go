@@ -21,6 +21,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
+	"github.com/NVIDIA/aistore/cmn/feat"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
@@ -569,7 +570,7 @@ func (m *AISbp) blist(uuid string, qbck cmn.QueryBcks) (bcks cmn.Bcks, err error
 // in part including apc.Flt* location specifier.
 // Here, and elsewhere down below, we hardcode (the default) `apc.FltPresent` to, essentially,
 // keep HeadObj() consistent across backends.
-func (m *AISbp) HeadObj(_ context.Context, lom *core.LOM, _ *http.Request) (oa *cmn.ObjAttrs, ecode int, err error) {
+func (m *AISbp) HeadObj(ctx context.Context, lom *core.LOM, _ *http.Request) (oa *cmn.ObjAttrs, ecode int, err error) {
 	var (
 		remAis    *remAis
 		op        *cmn.ObjectPropsV2
@@ -579,8 +580,18 @@ func (m *AISbp) HeadObj(_ context.Context, lom *core.LOM, _ *http.Request) (oa *
 		return
 	}
 	unsetUUID(&remoteBck)
-	if op, err = api.HeadObjectV2(remAis.bp, remoteBck, lom.ObjName,
+	params := remAis.bp
+	probeDeadline := core.IsFirstColdRange(ctx) && cmn.Rom.SendFile() > 0 && !cmn.Rom.Features().IsSet(feat.DisableGetDeadline)
+	if !core.IsFirstColdRange(ctx) {
+		ctx = context.Background() // preserve the ordinary HEAD lifetime
+	} else if probeDeadline {
+		params = remAis.bpL
+	}
+	if op, err = api.HeadObjectV2Context(ctx, params, remoteBck, lom.ObjName,
 		remAisHeadProps, api.HeadArgs{FltPresence: apc.FltPresent, Silent: true}); err != nil {
+		if probeDeadline && ctx.Err() == nil && cos.IsErrClientTimeout(err) {
+			return nil, http.StatusGatewayTimeout, cmn.NewErrRemoteHeadTimeout(err)
+		}
 		ecode, err = m.extractErrCode(err, remAis.uuid)
 		return
 	}

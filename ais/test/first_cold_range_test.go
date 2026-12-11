@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -50,7 +51,11 @@ func TestFirstColdRange(t *testing.T) {
 	var mu sync.Mutex
 	ledger := make(map[string][]event)
 	getEvents := func(key string) []event { mu.Lock(); defer mu.Unlock(); return slices.Clone(ledger[key]) }
-	canceled, started := make(chan struct{}), make(chan struct{})
+	type cancelGate struct{ started, canceled chan struct{} }
+	cancels := map[string]cancelGate{
+		"cancel":        {make(chan struct{}), make(chan struct{})},
+		"suffix-cancel": {make(chan struct{}), make(chan struct{})},
+	}
 	waitFor := func(ch <-chan struct{}) {
 		t.Helper()
 		select {
@@ -59,7 +64,16 @@ func TestFirstColdRange(t *testing.T) {
 			t.Fatal("timed out waiting for origin")
 		}
 	}
-	var rangeErrorHeads atomic.Int32
+	type probeGate struct {
+		started chan context.Context
+		release chan struct{}
+		calls   atomic.Int32
+	}
+	gates := map[string]*probeGate{
+		"suffix-overlap-head": {started: make(chan context.Context, 1), release: make(chan struct{})},
+		"suffix-overlap-get":  {started: make(chan context.Context, 1), release: make(chan struct{})},
+	}
+	var rangeErrorHeads, suffixHeads atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == apc.URLPathDae.S:
@@ -79,31 +93,69 @@ func TestFirstColdRange(t *testing.T) {
 		case "small":
 			size = 8 * cos.MiB
 		}
-		if key != "unversioned" && key != "s3-unversioned" {
+		if key == "suffix-replaced" && r.Method != http.MethodHead {
+			w.Header().Set(apc.HdrObjVersion, "2")
+		} else if key != "unversioned" && key != "s3-unversioned" && key != "suffix-unversioned" {
 			w.Header().Set(apc.HdrObjVersion, "1")
 		}
 		switch key {
-		case "s3-first-true", "same-bucket", "s3-unversioned", "version-only", "s3-whole-checksum":
+		case "suffix-s3", "s3-first-true", "same-bucket", "s3-unversioned", "version-only", "s3-whole-checksum":
 			w.Header().Add(apc.HdrObjCustomMD, cmn.ETag+"=origin-etag")
 		}
 		if key != "version-only" {
 			w.Header().Add(apc.HdrObjCustomMD, cos.HdrLastModified+"="+modified)
+		}
+		if g, ok := gates[key]; ok && ((key == "suffix-overlap-head" && r.Method == http.MethodHead) ||
+			(key == "suffix-overlap-get" && span == cmn.MakeRangeHdr(n-512*cos.KiB, 512*cos.KiB))) {
+			if g.calls.Add(1) == 1 {
+				g.started <- r.Context()
+			}
+			select {
+			case <-g.release:
+			case <-r.Context().Done():
+				return
+			}
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusForbidden) // the suffix must retry against the now-resident object
+				return
+			}
 		}
 		if r.Method == http.MethodHead {
 			switch key {
 			case "past-end", "sized-416", "empty", "unknown-size", "inconsistent-size":
 				rangeErrorHeads.Add(1)
 			}
+			if strings.HasPrefix(key, "suffix-") {
+				suffixHeads.Add(1)
+			}
+			if key == "suffix-get-only" || key == "suffix-denied" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			if key == "suffix-not-present" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if key == "suffix-resized" {
+				size = n/2 + 17 // The new version counter repeats after delete/recreate.
+			}
 			w.Header().Set(cos.HdrContentLength, strconv.FormatInt(size, 10))
 			return
 		}
-		if key == "cancel" && span != "" {
-			close(started)
+		if key == "suffix-denied" {
+			mu.Lock()
+			ledger[key] = append(ledger[key], event{span, 0})
+			mu.Unlock()
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if gate, ok := cancels[key]; ok && span != "" {
+			close(gate.started)
 			<-r.Context().Done()
 			mu.Lock()
 			ledger[key] = append(ledger[key], event{span, 0})
 			mu.Unlock()
-			close(canceled)
+			close(gate.canceled)
 			return
 		}
 		start, end, code := int64(0), size-1, 200
@@ -184,24 +236,29 @@ func TestFirstColdRange(t *testing.T) {
 	nativeURL := func(bck cmn.Bck, key string) string {
 		return bp.URL + apc.URLPathObjects.S + "/" + bck.Name + "/" + key + "?" + bck.AddToQuery(nil).Encode()
 	}
-	read := func(bck cmn.Bck, key string, s3 bool, start, length, total int64, want int) string {
+	readRangeCtx := func(ctx context.Context, bck cmn.Bck, key string, s3 bool, span string, start, length, total int64, want int) string {
 		t.Helper()
 		uri := nativeURL(bck, key)
 		if s3 {
 			uri = bp.URL + apc.URLPathS3.S + "/" + bck.Name + "/" + key
 		}
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, uri, http.NoBody)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, http.NoBody)
 		tassert.CheckFatal(t, err)
-		req.Header.Set(cos.HdrRange, cmn.MakeRangeHdr(start, length))
+		if span != "" {
+			req.Header.Set(cos.HdrRange, span)
+		}
 		resp, err := bp.Client.Do(req)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("%s GET: %v (context: %v)", key, err, context.Cause(ctx))
 		}
 		body, err := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, err == nil, "%s reading GET: %v (context: %v)", key, err, context.Cause(ctx))
 		if resp.StatusCode != want {
 			t.Fatalf("%s s3=%t: status %d want %d, body prefix %q", key, s3, resp.StatusCode, want, body[:min(len(body), 512)])
+		}
+		if want == http.StatusOK {
+			tassert.Fatalf(t, bytes.Equal(body, data[:total]), "incorrect full body for %s", key)
 		}
 		if want == 416 {
 			var expected string
@@ -232,6 +289,14 @@ func TestFirstColdRange(t *testing.T) {
 			tassert.Fatalf(t, bytes.Equal(body, data[start:start+length]), "incorrect body for %s", key)
 		}
 		return resp.Header.Get(cos.HdrETag)
+	}
+	readRange := func(bck cmn.Bck, key string, s3 bool, span string, start, length, total int64, want int) string {
+		t.Helper()
+		return readRangeCtx(t.Context(), bck, key, s3, span, start, length, total, want)
+	}
+	read := func(bck cmn.Bck, key string, s3 bool, start, length, total int64, want int) string {
+		t.Helper()
+		return readRange(bck, key, s3, cmn.MakeRangeHdr(start, length), start, length, total, want)
 	}
 	waitEvents := func(key string, count int) []event {
 		events := getEvents(key)
@@ -273,6 +338,85 @@ func TestFirstColdRange(t *testing.T) {
 	read(bck, "s3-whole-checksum", true, n-p, p, n, 206)
 	check(bck, "s3-whole-checksum", false, event{cmn.MakeRangeHdr(n-p, p), p})
 	setFlag(bck, feat.FirstColdRange, cos.ChecksumOneXxh, true)
+	for _, key := range []string{"suffix-native", "suffix-s3"} {
+		s3 := key == "suffix-s3"
+		heads := suffixHeads.Load()
+		readRange(bck, key, s3, "bytes=-524288", n-p, p, n, 206)
+		probe := event{cmn.MakeRangeHdr(n-p, p), p}
+		check(bck, key, false, probe)
+		read(bck, key, !s3, n-p-q, q, n, 206)
+		check(bck, key, true, probe, event{"", n})
+		tassert.Fatalf(t, suffixHeads.Load() == heads+1, "%s: expected one source HEAD", key)
+	}
+	// A later GET must finish its fill while the first suffix is still at the origin.
+	for _, key := range []string{"suffix-overlap-head", "suffix-overlap-get"} {
+		func() {
+			g := gates[key]
+			release := sync.OnceFunc(func() { close(g.release) })
+			defer release()
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, nativeURL(bck, key), http.NoBody)
+			tassert.CheckFatal(t, err)
+			req.Header.Set(cos.HdrRange, "bytes=-524288")
+			done := make(chan error, 1)
+			go func() {
+				resp, err := bp.Client.Do(req)
+				if err == nil {
+					body, readErr := io.ReadAll(resp.Body)
+					resp.Body.Close()
+					err = readErr
+					if err == nil && (resp.StatusCode != 206 || !bytes.Equal(body, data[n-p:]) ||
+						resp.Header.Get(cos.HdrContentRange) != fmt.Sprintf("bytes %d-%d/%d", n-p, n-1, n)) {
+						err = fmt.Errorf("%s: unexpected suffix response %s (%d bytes)", key, resp.Status, len(body))
+					}
+				}
+				done <- err
+			}()
+			var probe context.Context
+			select {
+			case probe = <-g.started:
+			case <-time.After(15 * time.Second):
+				t.Fatalf("%s: probe did not reach origin", key)
+			}
+			// The second GET must finish within the lifetime of the original, unreleased probe.
+			second, cancel := context.WithTimeoutCause(probe, 10*time.Second, errors.New("second GET blocked while original suffix probe was held"))
+			defer cancel()
+			if key == "suffix-overlap-head" {
+				readRangeCtx(second, bck, key, false, "", 0, n, n, http.StatusOK)
+			} else {
+				readRangeCtx(second, bck, key, false, cmn.MakeRangeHdr(0, q), 0, q, n, http.StatusPartialContent)
+			}
+			tassert.Fatalf(t, probe.Err() == nil, "%s: probe ended before second GET completed", key)
+			check(bck, key, true, event{"", n})
+			release()
+			tassert.CheckFatal(t, <-done)
+			tassert.Fatalf(t, g.calls.Load() == 1, "%s: origin received %d probes", key, g.calls.Load())
+			if key == "suffix-overlap-get" {
+				check(bck, key, true, event{"", n}, event{cmn.MakeRangeHdr(n-p, p), p})
+			} else {
+				check(bck, key, true, event{"", n}) // fallback used the other GET's fill
+			}
+		}()
+	}
+	for _, key := range []string{"suffix-unversioned", "suffix-not-present", "suffix-get-only"} {
+		heads := suffixHeads.Load()
+		readRange(bck, key, false, "bytes=-524288", n-p, p, n, 206)
+		check(bck, key, true, event{"", n})
+		tassert.Fatalf(t, suffixHeads.Load() == heads+1, "%s: expected one source HEAD", key)
+	}
+	heads := suffixHeads.Load()
+	readRange(bck, "suffix-denied", false, "bytes=-524288", n-p, p, n, http.StatusForbidden)
+	check(bck, "suffix-denied", false, event{"", 0})
+	tassert.Fatalf(t, suffixHeads.Load() == heads+1, "expected one forbidden source HEAD")
+	// The revision changes between HEAD and GET without changing the size.
+	readRange(bck, "suffix-replaced", false, "bytes=-524288", n-p, p, n, 206)
+	replaced := waitEvents("suffix-replaced", 2)
+	probed := slices.ContainsFunc(replaced, func(e event) bool { return e.span == cmn.MakeRangeHdr(n-p, p) && e.sent <= p })
+	tassert.Fatalf(t, len(replaced) == 2 && probed && slices.Contains(replaced, event{"", n}) && isPresent(bck, "suffix-replaced"), "changed revision: %v", replaced)
+	readRange(bck, "suffix-resized", false, "bytes=-524288", n-p, p, n, 206)
+	resized := waitEvents("suffix-resized", 2)
+	oldOffset := cmn.MakeRangeHdr(n/2+17-p, p)
+	tassert.Fatalf(t, len(resized) == 2 && slices.ContainsFunc(resized, func(e event) bool { return e.span == oldOffset && e.sent <= p }) && slices.Contains(resized, event{"", n}) && isPresent(bck, "suffix-resized"), "same revision, changed size: %v", resized)
+
 	for _, s3 := range []bool{false, true} {
 		key := fmt.Sprintf("s3-first-%t", s3)
 		probe := event{cmn.MakeRangeHdr(n-p, p), p}
@@ -299,28 +443,33 @@ func TestFirstColdRange(t *testing.T) {
 	t.Logf("fill-derived ETag: first %q, cached %q", firstTag, hotTag)
 	check(bck, noTag, true, fallback...)
 	// Cancel an in-flight source GET. The next reader must be able to fill the object.
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, nativeURL(bck, "cancel"), http.NoBody)
-	tassert.CheckFatal(t, err)
-	req.Header.Set(cos.HdrRange, cmn.MakeRangeHdr(0, p))
-	ended := make(chan error, 1)
-	go func() {
-		resp, er := bp.Client.Do(req)
-		if resp != nil {
-			_ = resp.Body.Close()
+	for _, tc := range []struct{ key, span, origin string }{
+		{"cancel", cmn.MakeRangeHdr(0, p), cmn.MakeRangeHdr(0, p)},
+		{"suffix-cancel", "bytes=-524288", cmn.MakeRangeHdr(n-p, p)},
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, nativeURL(bck, tc.key), http.NoBody)
+		tassert.CheckFatal(t, err)
+		req.Header.Set(cos.HdrRange, tc.span)
+		ended := make(chan error, 1)
+		go func() {
+			resp, er := bp.Client.Do(req)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			ended <- er
+		}()
+		waitFor(cancels[tc.key].started)
+		cancel()
+		waitFor(cancels[tc.key].canceled)
+		if err = <-ended; err == nil {
+			t.Fatal("canceled request succeeded")
 		}
-		ended <- er
-	}()
-	waitFor(started)
-	cancel()
-	waitFor(canceled)
-	if err = <-ended; err == nil {
-		t.Fatal("canceled request succeeded")
+		check(bck, tc.key, false, event{tc.origin, 0})
+		read(bck, tc.key, true, 0, q, n, 206)
+		check(bck, tc.key, true, event{tc.origin, 0}, event{"", n})
 	}
-	check(bck, "cancel", false, event{cmn.MakeRangeHdr(0, p), 0})
-	read(bck, "cancel", true, 0, q, n, 206)
-	check(bck, "cancel", true, event{cmn.MakeRangeHdr(0, p), 0}, event{"", n})
 
 	// Withhold reads on a small TCP receive window. The other API can complete a
 	// normal fill while the first response body is still outstanding.
@@ -339,7 +488,7 @@ func TestFirstColdRange(t *testing.T) {
 	}}
 	defer tr.CloseIdleConnections()
 	slowClient := http.Client{Transport: tr}
-	req, err = http.NewRequestWithContext(slowCtx, http.MethodGet, nativeURL(bck, "overlap"), http.NoBody)
+	req, err := http.NewRequestWithContext(slowCtx, http.MethodGet, nativeURL(bck, "overlap"), http.NoBody)
 	tassert.CheckFatal(t, err)
 	const big = 4 * cos.MiB
 	req.Header.Set(cos.HdrRange, cmn.MakeRangeHdr(0, big))

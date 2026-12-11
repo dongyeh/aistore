@@ -16,6 +16,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
@@ -113,6 +115,83 @@ func TestFirstColdRangeETLSource(t *testing.T) {
 	tassert.Fatalf(t, st.Size() == int64(len(bp.data)), "cached %d of %d bytes", st.Size(), len(bp.data))
 }
 
+type suffixFallbackBackend struct {
+	etlSourceBackend
+	head, proceed chan struct{}
+}
+
+func (b *suffixFallbackBackend) HeadObj(context.Context, *core.LOM, *http.Request) (*cmn.ObjAttrs, int, error) {
+	close(b.head)
+	<-b.proceed
+	return nil, http.StatusForbidden, errors.New("HEAD forbidden")
+}
+
+func (b *suffixFallbackBackend) GetObjReader(_ context.Context, _ *core.LOM, _, length int64, _ ...*core.ObjPin) core.GetReaderResult {
+	b.reads = append(b.reads, length)
+	return core.GetReaderResult{Err: errors.New("unexpected backend GET"), ErrCode: http.StatusInternalServerError}
+}
+
+func TestFirstSuffixCancelWhileRelocking(t *testing.T) {
+	for _, publish := range []bool{false, true} {
+		name := "absent"
+		if publish {
+			name = "published"
+		}
+		t.Run(name, func(t *testing.T) {
+			bp := &suffixFallbackBackend{}
+			bp.data = []byte("xxfooter")
+			bck := firstColdRangeTestBucket(t, bp)
+			lom := core.AllocLOM("suffix-relock")
+			defer core.FreeLOM(lom)
+			tassert.CheckFatal(t, lom.InitBck(bck))
+			lom.Bprops().WritePolicy.MD = apc.WriteDelayed
+			publishedAt := time.Now().UnixNano()
+			synctest.Test(t, func(t *testing.T) {
+				bp.head, bp.proceed = make(chan struct{}), make(chan struct{})
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/", http.NoBody)
+				req.Header.Set(cos.HdrRange, "bytes=-6")
+				w := httptest.NewRecorder()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					obj := core.AllocLOM(lom.ObjName)
+					defer core.FreeLOM(obj)
+					mockTarget.getObject(w, req, &dpq{}, bck, obj)
+				}()
+				<-bp.head
+				lom.Lock(true)
+				close(bp.proceed)
+				synctest.Wait() // HEAD returned; fallback is waiting for this writer
+				if publish {
+					w, err := lom.Create()
+					tassert.CheckFatal(t, err)
+					_, err = w.Write(bp.data)
+					tassert.CheckFatal(t, err)
+					tassert.CheckFatal(t, w.Close())
+					lom.SetSize(int64(len(bp.data)))
+					lom.SetAtimeUnix(publishedAt)
+					tassert.CheckFatal(t, lom.PersistMain(false))
+					_, err = lom.GetXattr(make([]byte, 4096))
+					tassert.Fatalf(t, cos.IsErrXattrNotFound(err), "expected delayed metadata: %v", err)
+				}
+				cancel()
+				lom.Unlock(true)
+				<-done
+				tassert.Fatalf(t, w.Code == http.StatusRequestTimeout && len(bp.reads) == 0,
+					"canceled fallback: HTTP %d, backend GET lengths %v", w.Code, bp.reads)
+				if !publish {
+					tassert.Fatalf(t, cos.IsNotExist(cos.Stat(lom.FQN)), "canceled fallback populated the cache")
+				}
+			})
+			if publish {
+				checkFilledRange(t, bck, lom.ObjName, &bp.etlSourceBackend, 0)
+			}
+		})
+	}
+}
+
 type firstRangeWriteFailure struct {
 	*httptest.ResponseRecorder
 	beforeError func()
@@ -165,4 +244,59 @@ func TestFirstRangeWriteErrorPreservesFill(t *testing.T) {
 	mockTarget.getObject(w, req, &dpq{}, bck, lom)
 	tassert.Fatalf(t, len(bp.reads) == 2 && bp.reads[0] == 6 && bp.reads[1] == 0, "reads: %v", bp.reads)
 	checkFilledRange(t, bck, obj, bp, 2)
+}
+
+type firstSuffixHeadFunc struct {
+	etlSourceBackend
+	head func()
+}
+
+func (b *firstSuffixHeadFunc) HeadObj(context.Context, *core.LOM, *http.Request) (*cmn.ObjAttrs, int, error) {
+	b.head()
+	return nil, http.StatusInternalServerError, errors.New("test metadata service failure")
+}
+
+func TestFirstSuffixHeadErrorPreservesFill(t *testing.T) {
+	bp := &firstSuffixHeadFunc{etlSourceBackend: etlSourceBackend{data: make([]byte, firstRangeMinObject)}}
+	copy(bp.data[2:], "footer")
+	bck := firstColdRangeTestBucket(t, bp)
+	const obj = "head-error"
+	lom := core.AllocLOM(obj)
+	defer core.FreeLOM(lom)
+	tassert.CheckFatal(t, lom.InitBck(bck))
+	lom.Bprops().WritePolicy.MD = apc.WriteDelayed
+	bp.head = func() { fillWhileProbing(t, bck, obj, &bp.etlSourceBackend) }
+	req := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
+	req.Header.Set(cos.HdrRange, "bytes=-6")
+	w := httptest.NewRecorder()
+	mockTarget.getObject(w, req, &dpq{}, bck, lom)
+	tassert.Fatalf(t, w.Code == http.StatusInternalServerError, "suffix HEAD error returned %d", w.Code)
+	checkFilledRange(t, bck, obj, &bp.etlSourceBackend, 1)
+}
+
+func TestFirstSuffixReleasesReservations(t *testing.T) {
+	bp := &firstSuffixHeadFunc{}
+	bck := firstColdRangeTestBucket(t, bp)
+	lom := core.AllocLOM("reservation-cleanup")
+	defer core.FreeLOM(lom)
+	tassert.CheckFatal(t, lom.InitBck(bck))
+	before := core.RR.Inflight()
+	s := &mockTarget.firstRanges
+	key := firstRangeKey{bid: lom.Bprops().BID, name: lom.Uname()}
+	buffers := s.buffers
+	sentinel := errors.New("test backend stopped")
+	bp.head = func() {
+		tassert.Fatalf(t, core.RR.Inflight() == before+1 && s.buffers == buffers+6 && s.entries[key].refs == 1, "reservation not acquired")
+		panic(sentinel)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
+	req.Header.Set(cos.HdrRange, "bytes=-6")
+	func() {
+		defer func() { tassert.Fatalf(t, recover() == sentinel, "did not reach backend") }()
+		mockTarget.getObject(httptest.NewRecorder(), req, &dpq{}, bck, lom)
+	}()
+	entry := s.entries[key]
+	tassert.Fatalf(t, core.RR.Inflight() == before && s.buffers == buffers && entry.refs == 0 && entry.expires > 0, "reader %d buffers %d entry %+v", core.RR.Inflight(), s.buffers, entry)
+	s.housekeep(entry.expires)
+	tassert.Fatalf(t, s.entries[key] == nil, "completed entry did not expire")
 }

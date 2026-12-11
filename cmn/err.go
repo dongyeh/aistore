@@ -295,6 +295,7 @@ type (
 	// - must not match net.Error or context.DeadlineExceeded
 	// - must not be mistaken for a (benign) client timeout
 	ErrRemoteGetTimeout struct {
+		headCause string
 		tout      time.Duration
 		renewSize int64
 	}
@@ -1555,7 +1556,23 @@ func NewErrRemoteGetTimeout(tout time.Duration, renewSize int64) *ErrRemoteGetTi
 	return &ErrRemoteGetTimeout{tout: tout, renewSize: renewSize}
 }
 
+// Keep SDK status wrappers and request URLs out of the client-facing diagnostic.
+func NewErrRemoteHeadTimeout(err error) *ErrRemoteGetTimeout {
+	for cause := errors.Unwrap(err); cause != nil; cause = errors.Unwrap(err) {
+		err = cause
+	}
+	switch err.Error() {
+	case "net/http: TLS handshake timeout", "context deadline exceeded", "i/o timeout":
+		return &ErrRemoteGetTimeout{headCause: err.Error()}
+	default:
+		return &ErrRemoteGetTimeout{headCause: "HTTP transport timeout"}
+	}
+}
+
 func (e *ErrRemoteGetTimeout) Error() string {
+	if e.headCause != "" {
+		return "remote HEAD: " + e.headCause
+	}
 	return fmt.Sprintf("remote GET timeout: received less than %s in %v (timeout.send_file_time)",
 		cos.IEC(e.renewSize, 1), e.tout)
 }
