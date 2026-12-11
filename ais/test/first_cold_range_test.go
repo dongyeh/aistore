@@ -356,6 +356,7 @@ func TestFirstColdRange(t *testing.T) {
 			defer release()
 			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, nativeURL(bck, key), http.NoBody)
 			tassert.CheckFatal(t, err)
+			api.SetAuxHeaders(req, &bp)
 			req.Header.Set(cos.HdrRange, "bytes=-524288")
 			done := make(chan error, 1)
 			go func() {

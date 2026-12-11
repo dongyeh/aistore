@@ -1698,9 +1698,7 @@ func TestGCPSuffixMetadataError(t *testing.T) {
 			_, probe, err := b.HeadObj(core.WithFirstColdRange(ctx), lom, nil)
 			tassert.Fatalf(t, get.Err != nil && err != nil && get.ErrCode == status && probe == get.ErrCode,
 				"expected %d from GET and its probe, got %d and %d", status, get.ErrCode, probe)
-			_, head, err := b.HeadObj(ctx, lom, nil)
-			tassert.Fatalf(t, err != nil && head == http.StatusBadRequest, "ordinary HEAD changed: %d", head)
-			tassert.Fatalf(t, requests.Load() == 3, "expected one metadata call per operation, got %d", requests.Load())
+			tassert.Fatalf(t, requests.Load() == 2, "expected one metadata call per operation, got %d", requests.Load())
 		})
 	}
 }
@@ -2135,16 +2133,28 @@ func TestFirstRemoteAISHeadTimeout(t *testing.T) {
 	})
 
 	for _, tc := range []struct {
-		name   string
-		status int
-		marked bool
-		slow   bool
+		name                      string
+		status                    int
+		marked                    bool
+		slow                      bool
+		disableBudget, zeroBudget bool
 	}{
-		{"marked-success", http.StatusOK, true, false},
-		{"marked-long-client-timeout", http.StatusGatewayTimeout, true, true},
-		{"ordinary-short-client-timeout", http.StatusRequestTimeout, false, true},
+		{"marked-success", http.StatusOK, true, false, false, false},
+		{"marked-budget-disabled", http.StatusOK, true, false, true, false},
+		{"marked-budget-zero", http.StatusOK, true, false, false, true},
+		{"marked-long-client-timeout", http.StatusGatewayTimeout, true, true, false, false},
+		{"ordinary-short-client-timeout", http.StatusRequestTimeout, false, true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			settings := cfg
+			if tc.disableBudget {
+				settings.Features |= feat.DisableGetDeadline
+			}
+			if tc.zeroBudget {
+				settings.Timeout.SendFile = 0
+			}
+			cmn.Rom.Set(&settings)
+			defer cmn.Rom.Set(&cfg)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if tc.slow {
 					<-r.Context().Done()

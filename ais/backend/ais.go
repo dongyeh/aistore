@@ -584,7 +584,7 @@ func (m *AISbp) HeadObj(ctx context.Context, lom *core.LOM, _ *http.Request) (oa
 	probeDeadline := core.IsFirstColdRange(ctx) && cmn.Rom.SendFile() > 0 && !cmn.Rom.Features().IsSet(feat.DisableGetDeadline)
 	if !core.IsFirstColdRange(ctx) {
 		ctx = context.Background() // preserve the ordinary HEAD lifetime
-	} else if probeDeadline {
+	} else {
 		params = remAis.bpL
 	}
 	if op, err = api.HeadObjectV2Context(ctx, params, remoteBck, lom.ObjName,
