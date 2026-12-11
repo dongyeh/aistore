@@ -517,6 +517,9 @@ func (azbp *azbp) GetObjReader(ctx context.Context, lom *core.LOM, offset, lengt
 			default:
 				setRangeAttrs(&res, apc.Azure, strValue(resp.ContentType), "", etag)
 				res.Range.Attrs.SetVersion(etag)
+				if md5, ok := h.EncodeCksum(respProps.ContentMD5); ok {
+					res.Range.Attrs.SetCustomKey(cmn.MD5ObjMD, md5)
+				}
 				if v := resp.LastModified; v != nil {
 					res.Range.Attrs.SetCustomKey(cos.HdrLastModified, fmtHdrTime(v.UTC()))
 				}

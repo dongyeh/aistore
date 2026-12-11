@@ -93,7 +93,7 @@ func (t *target) objHeadV2(r *http.Request, whdr http.Header, dpq *dpq, bck *met
 		}
 
 		if exists && latest {
-			if e := lom.ObjAttrs().CheckEq(oa); e != nil {
+			if e := lom.CheckRemoteHeadEq(oa); e != nil {
 				return http.StatusConflict, cmn.NewErrRemoteMetadataMismatch(e)
 			}
 			if lom.Bck().IsCloud() {
@@ -154,7 +154,7 @@ func _syncHEAD(lom *core.LOM, oa *cmn.ObjAttrs) {
 	if err := lom.Load(false /*cache it*/, true /*locked*/); err != nil {
 		return
 	}
-	if noa := lom.ObjAttrs(); noa.CheckEq(oa) != nil || !noa.SyncRemote(oa) {
+	if lom.CheckRemoteHeadEq(oa) != nil || !lom.ObjAttrs().SyncRemote(oa) {
 		return
 	}
 

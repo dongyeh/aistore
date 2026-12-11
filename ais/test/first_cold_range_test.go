@@ -244,6 +244,7 @@ func TestFirstColdRange(t *testing.T) {
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, http.NoBody)
 		tassert.CheckFatal(t, err)
+		api.SetAuxHeaders(req, &bp)
 		if span != "" {
 			req.Header.Set(cos.HdrRange, span)
 		}
@@ -452,6 +453,7 @@ func TestFirstColdRange(t *testing.T) {
 		defer cancel()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, nativeURL(bck, tc.key), http.NoBody)
 		tassert.CheckFatal(t, err)
+		api.SetAuxHeaders(req, &bp)
 		req.Header.Set(cos.HdrRange, tc.span)
 		ended := make(chan error, 1)
 		go func() {
@@ -476,9 +478,11 @@ func TestFirstColdRange(t *testing.T) {
 	// normal fill while the first response body is still outstanding.
 	slowCtx, stop := context.WithTimeout(t.Context(), 90*time.Second)
 	defer stop()
-	dialer := net.Dialer{}
-	tr := &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-		conn, er := dialer.DialContext(ctx, network, addr)
+	slowClient := *bp.Client
+	tr := slowClient.Transport.(*http.Transport).Clone()
+	dial := tr.DialContext
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, er := dial(ctx, network, addr)
 		if er == nil {
 			if er = conn.(*net.TCPConn).SetReadBuffer(64 * cos.KiB); er != nil {
 				cos.Close(conn)
@@ -486,11 +490,12 @@ func TestFirstColdRange(t *testing.T) {
 			}
 		}
 		return conn, er
-	}}
+	}
 	defer tr.CloseIdleConnections()
-	slowClient := http.Client{Transport: tr}
+	slowClient.Transport = tr
 	req, err := http.NewRequestWithContext(slowCtx, http.MethodGet, nativeURL(bck, "overlap"), http.NoBody)
 	tassert.CheckFatal(t, err)
+	api.SetAuxHeaders(req, &bp)
 	const big = 4 * cos.MiB
 	req.Header.Set(cos.HdrRange, cmn.MakeRangeHdr(0, big))
 	slow, err := slowClient.Do(req)

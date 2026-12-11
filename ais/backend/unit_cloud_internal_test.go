@@ -88,6 +88,63 @@ func TestAWSWriteConditions(t *testing.T) {
 	}
 }
 
+func TestAWSFirstRangeObjectMD5(t *testing.T) {
+	const digest = "be497c2168e374f414a351c49379c01a" // MD5 of 01234567890123456789
+	for _, tc := range []struct {
+		name, region, endpoint, encryption, customer, tag string
+		wantMD5                                           bool
+	}{
+		{"plain", "us-east-1", "https://s3.us-east-1.amazonaws.com", "", "", digest, true},
+		{"sse-s3", "us-east-1", "https://s3.us-east-1.amazonaws.com", "AES256", "", digest, true},
+		{"fips-dualstack", "us-gov-west-1", "https://s3-fips.dualstack.us-gov-west-1.amazonaws.com", "AES256", "", digest, true},
+		{"sse-kms", "us-east-1", "https://s3.us-east-1.amazonaws.com", "aws:kms", "", "1234567890abcdef1234567890abcdef", false},
+		{"sse-c", "us-east-1", "https://s3.us-east-1.amazonaws.com", "", "AES256", digest, false},
+		{"multipart", "us-east-1", "https://s3.us-east-1.amazonaws.com", "", "", digest + "-2", false},
+		{"opaque-origin", "us-east-1", "https://compatible.example", "", "", digest, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lom := &core.LOM{ObjName: "object"}
+			*lom.Bck() = meta.Bck{Name: "bucket", Provider: apc.AWS, Props: &cmn.Bprops{
+				Extra: cmn.ExtraProps{AWS: cmn.ExtraPropsAWS{CloudRegion: tc.region, Profile: "range-md5-test"}},
+			}}
+			var gets int
+			transport := mptMetadataTransport(func(req *http.Request) (*http.Response, error) {
+				gets++
+				tassert.Fatalf(t, req.Method == http.MethodGet && req.Header.Get(cos.HdrRange) == "bytes=2-7", "unexpected request %v", req.URL)
+				w := httptest.NewRecorder()
+				w.Header().Set(cos.HdrContentRange, "bytes 2-7/20")
+				w.Header().Set(cos.HdrContentLength, "6")
+				w.Header().Set(cos.HdrETag, cmn.QuoteETag(tc.tag))
+				if tc.encryption != "" {
+					w.Header().Set("X-Amz-Server-Side-Encryption", tc.encryption)
+				}
+				if tc.customer != "" {
+					w.Header().Set("X-Amz-Server-Side-Encryption-Customer-Algorithm", tc.customer)
+				}
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.WriteString("234567")
+				resp := w.Result()
+				resp.Request = req
+				return resp, nil
+			})
+			sc := sessConf{profile: "range-md5-test", region: tc.region, endpoint: awsEndpoint(lom.Bck().Bucket())}
+			client := s3.New(s3.Options{Region: sc.region, BaseEndpoint: aws.String(tc.endpoint), UsePathStyle: true,
+				HTTPClient: &http.Client{Transport: transport}, Credentials: aws.AnonymousCredentials{}})
+			clients.Store(sc._cid(), client)
+			t.Cleanup(func() { clients.Delete(sc._cid()) })
+			res := (&s3bp{}).GetObjReader(core.WithFirstColdRange(t.Context()), lom, 2, 6, nil)
+			tassert.CheckFatal(t, res.Err)
+			defer res.R.Close()
+			tassert.Fatalf(t, res.Range != nil && res.Range.Err == nil, "unexpected Range metadata %+v", res.Range)
+			body, err := io.ReadAll(res.R)
+			tassert.CheckFatal(t, err)
+			tag, _ := res.Range.Attrs.GetCustomKey(cmn.ETag)
+			md5, ok := res.Range.Attrs.GetCustomKey(cmn.MD5ObjMD)
+			tassert.Fatalf(t, gets == 1 && string(body) == "234567" && tag == tc.tag && ok == tc.wantMD5 && (!ok || md5 == digest), "GETs=%d body=%q ETag=%q md5=%q", gets, body, tag, md5)
+		})
+	}
+}
+
 // fake S3: CreateMultipartUpload, UploadPart, CompleteMultipartUpload, AbortMultipartUpload
 type condS3Transport struct {
 	match, none string
@@ -1773,6 +1830,9 @@ func testBackendRangeMetadata(t *testing.T, provider, scenario string) {
 			return
 		}
 		if r.Method == http.MethodHead && provider == apc.Azure {
+			if scenario == "exact" {
+				h.Set("Content-MD5", "vkl8IWjjdPQUo1HEk3nAGg==")
+			}
 			metadata.Add(1)
 			if scenario != "missing-properties-etag" {
 				h.Set(cos.HdrETag, `"v1"`)
@@ -2029,6 +2089,10 @@ func testBackendRangeMetadata(t *testing.T, provider, scenario string) {
 		tassert.Errorf(t, got == wantModified, "Last-Modified %q, want %q", got, wantModified)
 		if provider != apc.Azure {
 			return
+		}
+		if scenario == "exact" {
+			digest, _ := oa.GetCustomKey(cmn.MD5ObjMD)
+			tassert.Errorf(t, digest == "be497c2168e374f414a351c49379c01a", "whole-object MD5 %q", digest)
 		}
 		tassert.Errorf(t, oa.Version() == "v1", "native version %q", oa.Version())
 		_, ok := oa.GetCustomKey(cmn.VersionObjMD)
