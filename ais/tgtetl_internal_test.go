@@ -132,11 +132,8 @@ func (b *suffixFallbackBackend) GetObjReader(_ context.Context, _ *core.LOM, _, 
 }
 
 func TestFirstSuffixCancelWhileRelocking(t *testing.T) {
-	for _, publish := range []bool{false, true} {
-		name := "absent"
-		if publish {
-			name = "published"
-		}
+	for _, name := range []string{"absent", "published", "live"} {
+		publish := name != "absent"
 		t.Run(name, func(t *testing.T) {
 			bp := &suffixFallbackBackend{}
 			bp.data = []byte("xxfooter")
@@ -176,10 +173,36 @@ func TestFirstSuffixCancelWhileRelocking(t *testing.T) {
 					_, err = lom.GetXattr(make([]byte, 4096))
 					tassert.Fatalf(t, cos.IsErrXattrNotFound(err), "expected delayed metadata: %v", err)
 				}
+				if name == "live" {
+					time.Sleep(2 * cos.PollSleepShort)
+					select {
+					case <-done:
+						lom.Unlock(true)
+						t.Fatal("live request stopped while writer held the lock")
+					default:
+					}
+					lom.Unlock(true)
+					<-done
+					tassert.Fatalf(t, w.Code == http.StatusPartialContent && w.Body.String() == "footer" && len(bp.reads) == 0,
+						"live fallback: HTTP %d, backend GETs %v", w.Code, bp.reads)
+					return
+				}
 				cancel()
+				synctest.Wait()
+				select {
+				case <-done:
+				default:
+					lom.Unlock(true)
+					<-done
+					t.Fatal("canceled handler waited for writer unlock")
+				}
+				key := firstRangeKey{bid: lom.Bprops().BID, name: lom.Uname()}
+				entry := mockTarget.firstRanges.entries[key]
+				released := entry != nil && entry.refs == 0
+				status, reads := w.Code, len(bp.reads)
 				lom.Unlock(true)
-				<-done
-				tassert.Fatalf(t, w.Code == http.StatusRequestTimeout && len(bp.reads) == 0,
+				tassert.Fatalf(t, released, "attempt reference still held before writer unlock")
+				tassert.Fatalf(t, status == http.StatusRequestTimeout && reads == 0,
 					"canceled fallback: HTTP %d, backend GET lengths %v", w.Code, bp.reads)
 				if !publish {
 					tassert.Fatalf(t, cos.IsNotExist(cos.Stat(lom.FQN)), "canceled fallback populated the cache")

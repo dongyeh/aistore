@@ -888,7 +888,10 @@ do: // retry uplock or ec-recovery, the latter only once
 				suffixChecked = true // never admit this request again on fallback
 				if goi.unlocked {
 					suffixFallback = goi.req.Context() // recheck after this or any later lock wait
-					goi.lom.Lock(false)
+					if err := goi.relockAfterSuffix(suffixFallback); err != nil {
+						goi.remoteOnly = true
+						return http.StatusRequestTimeout, err
+					}
 					goi.unlocked = false
 				}
 				cold = false

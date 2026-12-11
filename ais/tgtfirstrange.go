@@ -205,6 +205,18 @@ func firstSuffixPin(provider string, oa *cmn.ObjAttrs) *core.ObjPin {
 	return nil
 }
 
+// Wait for a concurrent fill without keeping a canceled suffix request alive.
+func (goi *getOI) relockAfterSuffix(ctx context.Context) error {
+	for delay := time.Millisecond; !goi.lom.TryLock(false); delay = min(2*delay, cos.PollSleepShort) {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+	return nil
+}
+
 // Bound the metadata request separately; the range reader manages its own body deadline.
 func (goi *getOI) firstSuffixHead(ctx context.Context, bp core.Backend) (*cmn.ObjAttrs, int, error) {
 	tout := cmn.Rom.SendFile()
