@@ -1,87 +1,78 @@
-name: Go Tests
+name: AIS first cold range candidate verification
 on:
   push:
-    branches:
-      - main
-  pull_request:
+    branches: [codex/ais418-plan30-ci]
   workflow_dispatch:
-
+permissions:
+  contents: read
 jobs:
-  test:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
+      fail-fast: false
       matrix:
-        go-version: ['1.27.x']
-        # os: [ubuntu-latest, macos-latest]
-        # TODO: provide support for MacOS (!1169)
-        os: [ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+        include:
+          - name: PR2
+            sha: 649efb75fcd73a1af63b22abe78af21e5cb1efc8
+          - name: PR3
+            sha: 8116a76be32db2ad7175c136ae4214a53b26ead1
+    name: ${{ matrix.name }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-
-      - name: Install Go
-        uses: actions/setup-go@v7
+      - uses: actions/checkout@v7
         with:
-          go-version: ${{ matrix.go-version }}
-
-      - name: Setup Python
-        uses: actions/setup-python@v7
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@v7
         with:
-          python-version: '3.x'
-
-      - name: Install s3cmd via pip
+          go-version: 1.27.x
+      - name: Verify source and Go version
+        env:
+          EXPECTED: ${{ matrix.sha }}
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install --user s3cmd
-          echo "$HOME/.local/bin" >> $GITHUB_PATH
-
-      - name: Install xxhash
-        if: matrix.os == 'ubuntu-latest'
+          set -ex
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          go version
+      - name: Cloud backend suite
+        run: go test -count=1 -tags='debug aws gcp azure oci' ./ais/backend/...
+      - name: Named race tests
+        env:
+          CANDIDATE: ${{ matrix.name }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y xxhash
-
-      # Uncomment when macOS is enabled and added to the matrix
-      # - name: Install xxhash (macOS)
-      #   if: matrix.os == 'macos-latest'
-      #   run: |
-      #     brew update
-      #     brew install xxhash
-
-      - name: Configure s3cmd for AIS
-        run: |
-          cat > "$HOME/.s3cfg" << 'EOF'
-          [default]
-          host_base = localhost:8080/s3
-          host_bucket = localhost:8080/s3/%(bucket)
-          access_key = NO_KEY
-          secret_key = NO_SECRET
-          use_https = False
-          signature_v2 = False
-          check_ssl_certificate = False
-          EOF
-
-      - name: Configure system
-        run: |
-          sudo sysctl -w vm.swappiness=10
-
-      - name: Free disk space
-        run: |
-          echo "== before =="
-          df -kh
-          du -sh /usr/local/lib/android /usr/share/dotnet 2>/dev/null || true
-          sudo rm -rf /usr/local/lib/android || true
-          sudo rm -rf /usr/share/dotnet || true
-          echo "== after =="
-          df -kh
-
-      # Promote sources are restricted to /var/lib/ais/promote (see apc.PromoteRoot).
-      - name: Create promote source root
-        run: sudo install -d -m 0755 -o "$USER" -g "$(id -gn)" /var/lib/ais/promote
-
-      - name: Run and test AIStore
-        run: |
-          export GOPATH="$(go env GOPATH)"
-          export NUM_PROXY=2 NUM_TARGET=4 MPATH_CNT=4
-          scripts/clean_deploy.sh --target-cnt $NUM_TARGET --proxy-cnt $NUM_PROXY --mountpath-cnt $MPATH_CNT --deployment all --remote-proxy-cnt 1 --remote-target-cnt 1
-          BUCKET="ais://test" make test-short
+          set -eo pipefail
+          go test -count=1 -json -race -tags='debug etl aws gcp azure oci' ./ais ./ais/backend ./api -run '^Test(First|BackendRangeMetadata|GCPSuffixMetadataError|HeadObjectV2CancelDuringBackoff)' | tee "$RUNNER_TEMP/tests.jsonl"
+          python3 - <<'PY'
+          import json, os, pathlib
+          package = 'github.com/NVIDIA/aistore/'
+          want = {
+            ('ais','TestFirstColdRangeETLSource'),
+            ('ais','TestFirstRangeWriteErrorPreservesFill'),
+            ('ais/backend','TestBackendRangeMetadata/gcp/overlong'),
+            ('ais/backend','TestBackendRangeMetadata/gcp/quoted-etag'),
+            ('ais/backend','TestBackendRangeMetadata/gcp/weak-etag'),
+          }
+          if os.environ['CANDIDATE'] == 'PR3':
+            want.update({
+              ('ais','TestFirstSuffixCancelWhileRelocking'),
+              ('ais','TestFirstSuffixCancelWhileRelocking/published'),
+              ('ais','TestFirstSuffixReleasesReservations'),
+              ('ais','TestFirstSuffixHeadErrorPreservesFill'),
+              ('ais','TestFirstSuffixRecreatedObject'),
+              ('ais/backend','TestFirstRemoteAISHeadTimeout/marked-long-client-timeout'),
+              ('ais/backend','TestBackendRangeMetadata/azure/missing-properties-etag'),
+            })
+          events = map(json.loads, (pathlib.Path(os.environ['RUNNER_TEMP'])/'tests.jsonl').read_text().splitlines())
+          passed = {(e['Package'].removeprefix(package),e.get('Test')) for e in events if e.get('Action')=='pass'}
+          if want-passed:
+            raise SystemExit(f'Missing PASS: {want-passed}')
+          print(*sorted(want),sep='\n')
+          PY
+      - name: Install repository lint version
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15.0
+          install-mode: goinstall
+          args: --timeout=30m
+      - name: Cloud-tagged lint
+        run: TAGS='etl nethttp debug oteltracing oci aws gcp azure' make lint
