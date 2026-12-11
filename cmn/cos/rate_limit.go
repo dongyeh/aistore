@@ -6,6 +6,7 @@
 package cos
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"runtime"
@@ -180,8 +181,15 @@ func NewAdaptRateLim(maxTokens, retries int, tokenIval time.Duration) (*AdaptRat
 }
 
 func (arl *AdaptRateLim) Acquire() error {
+	return arl.acquireContext(context.Background())
+}
+
+func (arl *AdaptRateLim) acquireContext(ctx context.Context) error {
 	var sleep time.Duration
 	for i := 0; ; i++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		arl.mu.Lock()
 		prevGranted := arl.tsb.granted
 		reason := arl.RateLim.acquire()
@@ -206,7 +214,9 @@ func (arl *AdaptRateLim) Acquire() error {
 		}
 		sleep = ClampDuration(sleep+sleep>>1, arl.minBtwn, arl.minBtwn<<2)
 		arl.mu.Unlock()
-		time.Sleep(sleep)
+		if err := waitToken(ctx, sleep); err != nil {
+			return err
+		}
 		if i > 0 {
 			// poor-man's jitter
 			runtime.Gosched()
@@ -295,11 +305,32 @@ func (arl *AdaptRateLim) SleepMore(sleep time.Duration) error {
 }
 
 func (arl *AdaptRateLim) RetryAcquire(sleep time.Duration) {
+	_ = arl.RetryAcquireContext(context.Background(), sleep)
+}
+
+// RetryAcquireContext preserves RetryAcquire's best-effort pacing and allows the caller to stop waiting.
+func (arl *AdaptRateLim) RetryAcquireContext(ctx context.Context, sleep time.Duration) error {
 	for ; sleep < DfltRateMaxWait; sleep += sleep >> 1 {
-		if arl.Acquire() == nil {
-			return
+		if arl.acquireContext(ctx) == nil {
+			break
 		}
-		time.Sleep(sleep)
+		if err := waitToken(ctx, sleep); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func waitToken(ctx context.Context, d time.Duration) error {
+	if ctx.Done() == nil {
+		time.Sleep(d)
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(d):
+		return nil
 	}
 }
 

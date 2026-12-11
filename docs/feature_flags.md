@@ -373,3 +373,9 @@ revision can lead to regular filling. Other probe errors may reach the client,
 whose next GET within the window can fill the object. Query-signed S3 requests
 use the same admission rules. Buckets using S3-Presigned-Request retain their
 regular read path.
+
+A suffix range such as `bytes=-524288` uses HEAD to locate the tail and a range
+GET tied to the observed revision. A missing usable revision falls back to the
+regular read. The probe releases the object lock before contacting the backend.
+The configured HEAD deadline includes local rate-limit waiting and returns 504
+on expiry.

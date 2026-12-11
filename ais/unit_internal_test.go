@@ -29,6 +29,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/NVIDIA/aistore/ais/s3"
@@ -1119,6 +1120,151 @@ func TestRLBackendOnDemand(t *testing.T) {
 	tassert.Fatalf(t, bp.acquire(lom.Bck(), http.MethodGet) == nil, "expected no limiter when not configured")
 	conf.OnDemand = true
 	tassert.Fatalf(t, bp.acquire(lom.Bck(), http.MethodGet) == arl && arl.IsActive(), "expected the same activated limiter")
+}
+
+type suffixHeadBackend struct {
+	throttleBackend
+	provider string
+	headCode int
+}
+
+func (b *suffixHeadBackend) Provider() string { return b.provider }
+
+func (b *suffixHeadBackend) HeadObj(context.Context, *core.LOM, *http.Request) (*cmn.ObjAttrs, int, error) {
+	b.calls++
+	if b.headCode != 0 {
+		return nil, b.headCode, errors.New(http.StatusText(b.headCode))
+	}
+	oa := &cmn.ObjAttrs{Size: firstRangeMinObject}
+	oa.SetVersion("1")
+	return oa, 0, nil
+}
+
+func (b *suffixHeadBackend) GetObjReader(context.Context, *core.LOM, int64, int64, ...*core.ObjPin) core.GetReaderResult {
+	b.calls++
+	return core.GetReaderResult{Err: errors.New("unexpected backend GET")}
+}
+
+type resizedSuffixBackend struct{ suffixHeadBackend }
+
+func (b *resizedSuffixBackend) GetObjReader(_ context.Context, _ *core.LOM, _, _ int64, pins ...*core.ObjPin) core.GetReaderResult {
+	b.calls++
+	info := &core.RangeReadInfo{Attrs: cmn.ObjAttrs{Size: 2 * firstRangeMinObject}}
+	info.Attrs.SetVersion("1")
+	if pin := firstSuffixPin(apc.AIS, &info.Attrs); pin == nil || *pin != *core.RangePin(pins) {
+		panic("fixture pin mismatch")
+	}
+	return core.GetReaderResult{Range: info}
+}
+
+func TestFirstSuffixRecreatedObject(t *testing.T) {
+	b := &resizedSuffixBackend{suffixHeadBackend{provider: apc.AIS}}
+	goi := getOI{}
+	res, offset := goi.firstSuffixReader(t.Context(), b, 6)
+	tassert.Fatalf(t, b.calls == 2 && offset == firstRangeMinObject-6 && res.Range != nil && cos.IsErrPreconditionFailed(res.Range.Err), "suffix offset %d result %+v", offset, res)
+}
+
+func TestFirstSuffixHeadFallback(t *testing.T) {
+	for _, provider := range []string{apc.AWS, apc.AIS, apc.OCI, apc.GCP, apc.Azure} {
+		for _, code := range []int{401, 403, 404, 405, 501, 500, 504} {
+			bp := &suffixHeadBackend{provider: provider, headCode: code}
+			goi := getOI{}
+			res, _ := goi.firstSuffixReader(t.Context(), bp, 512*cos.KiB)
+			want := code
+			if provider != apc.Azure && provider != apc.GCP && code != 500 && code != 504 {
+				want = 0 // let the ordinary GET decide
+			}
+			tassert.Fatalf(t, bp.calls == 1 && res.ErrCode == want && (res.Err == nil) == (want == 0) && res.R == nil && res.Range == nil,
+				"%s HEAD %d: got %+v, want status %d", provider, code, res, want)
+		}
+	}
+}
+
+func TestFirstRangeTokenWait(t *testing.T) {
+	cfg := cmn.GCO.Get().ClusterConfig
+	defer cmn.Rom.Set(&cmn.GCO.Get().ClusterConfig)
+	cfg.Timeout.SendFile = cos.Duration(5 * time.Second)
+	cmn.Rom.Set(&cfg)
+	for _, tc := range []struct {
+		name    string
+		verb    string
+		retries int
+		offset  int64
+		want    int
+	}{
+		{"cancel-during-acquire", http.MethodHead, 1, -1, http.StatusRequestTimeout},
+		{"cancel-explicit-get", http.MethodGet, 1, 0, http.StatusRequestTimeout},
+		{"cancel-after-head", http.MethodGet, 1, -1, http.StatusRequestTimeout},
+		{"deadline-between-acquires", http.MethodHead, 0, -1, http.StatusGatewayTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				lom := core.AllocLOM(tc.name)
+				defer core.FreeLOM(lom)
+				tassert.CheckFatal(t, lom.InitBck(meta.NewBck(testBucket, apc.AIS, cmn.NsGlobal)))
+				props := *lom.Bprops()
+				props.RateLimit.Backend.Enabled = true
+				lom.Bck().Props = &props
+				node := &target{}
+				arl, err := cos.NewAdaptRateLim(1, tc.retries, time.Minute)
+				tassert.CheckFatal(t, err)
+				tassert.Fatalf(t, arl.TryAcquire(), "cannot exhaust %s budget", tc.verb)
+				node.ratelim.Store(rateKey(lom.Bck(), tc.verb), arl)
+				wantCalls := 0
+				if tc.offset >= 0 {
+					wantCalls = 1 // explicit GET reaches the backend after pacing
+				} else if tc.verb == http.MethodGet {
+					head, err := cos.NewAdaptRateLim(1, 0, time.Second)
+					tassert.CheckFatal(t, err)
+					node.ratelim.Store(rateKey(lom.Bck(), http.MethodHead), head)
+					wantCalls = 1 // metadata succeeded before GET was queued
+				}
+				backend := &suffixHeadBackend{provider: apc.AIS}
+				bp := &rlbackend{Backend: backend, t: node}
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/obj", http.NoBody)
+				goi := getOI{t: node, lom: lom, req: req, dpq: &dpq{}}
+				// Reproduce admission before the first read takes ownership.
+				const length = 512 * cos.KiB
+				before := core.RR.Inflight()
+				tassert.Fatalf(t, core.RR.Reserve(1, before+1) == 1, "cannot reserve reader")
+				node.firstRanges.buffers = length
+				explicit := tc.offset >= 0
+				lom.Lock(explicit)
+				code := make(chan int, 1)
+				start := time.Now()
+				go func() {
+					_, status, _ := goi.tryFirstRange(bp, tc.offset, length)
+					code <- status
+				}()
+				synctest.Wait()
+				wantLock := apc.LockNone
+				if explicit {
+					wantLock = apc.LockWrite
+				}
+				tassert.Fatalf(t, lom.IsLocked() == wantLock && core.RR.Inflight() == before+1, "unexpected lock or reader count while waiting for %s", tc.verb)
+				var elapsed time.Duration
+				if tc.want == http.StatusRequestTimeout {
+					cancel()
+				} else {
+					elapsed = cfg.Timeout.SendFile.D()
+				}
+				status := <-code
+				waited := time.Since(start)
+				if tc.offset >= 0 {
+					tassert.Fatalf(t, waited > 0, "explicit GET skipped pacing")
+				} else {
+					tassert.Fatalf(t, waited == elapsed, "suffix waited %v, expected %v", waited, elapsed)
+				}
+				tassert.Fatalf(t, status == tc.want, "status %d, expected %d", status, tc.want)
+				tassert.Fatalf(t, backend.calls == wantCalls && core.RR.Inflight() == before && node.firstRanges.buffers == 0, "unexpected backend call or unreleased reservation")
+				tassert.Fatalf(t, lom.TryLock(true), "object still locked after queued %s", tc.verb)
+				lom.Unlock(true)
+			})
+		})
+	}
 }
 
 func TestRLBackendHeadReturnsRetryError(t *testing.T) {
