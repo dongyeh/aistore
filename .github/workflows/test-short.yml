@@ -16,7 +16,7 @@ jobs:
           - name: PR2
             sha: 649efb75fcd73a1af63b22abe78af21e5cb1efc8
           - name: PR3
-            sha: 8116a76be32db2ad7175c136ae4214a53b26ead1
+            sha: b9d7f19b11038ecec8fa9eef1585283f550539d9
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v7
@@ -60,6 +60,7 @@ jobs:
               ('ais','TestFirstSuffixHeadErrorPreservesFill'),
               ('ais','TestFirstSuffixRecreatedObject'),
               ('ais/backend','TestFirstRemoteAISHeadTimeout/marked-long-client-timeout'),
+              ('ais/backend','TestFirstRemoteAISHeadTimeout/tls-handshake'),
               ('ais/backend','TestBackendRangeMetadata/azure/missing-properties-etag'),
             })
           events = map(json.loads, (pathlib.Path(os.environ['RUNNER_TEMP'])/'tests.jsonl').read_text().splitlines())

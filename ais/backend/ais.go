@@ -7,7 +7,6 @@ package backend
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -590,9 +589,8 @@ func (m *AISbp) HeadObj(ctx context.Context, lom *core.LOM, _ *http.Request) (oa
 	}
 	if op, err = api.HeadObjectV2Context(ctx, params, remoteBck, lom.ObjName,
 		remAisHeadProps, api.HeadArgs{FltPresence: apc.FltPresent, Silent: true}); err != nil {
-		if probeDeadline && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-			tout := params.Client.Timeout
-			return nil, http.StatusGatewayTimeout, cmn.NewErrRemoteGetTimeout(tout, cmn.XferRenewSize(tout))
+		if probeDeadline && ctx.Err() == nil && cos.IsErrClientTimeout(err) {
+			return nil, http.StatusGatewayTimeout, cmn.NewErrRemoteHeadTimeout(err)
 		}
 		ecode, err = m.extractErrCode(err, remAis.uuid)
 		return

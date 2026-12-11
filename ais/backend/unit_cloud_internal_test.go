@@ -13,6 +13,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -2096,6 +2097,36 @@ func TestFirstRemoteAISHeadTimeout(t *testing.T) {
 	cfg.Features &^= feat.DisableGetDeadline
 	cmn.Rom.Set(&cfg)
 	defer cmn.Rom.Set(&cmn.GCO.Get().ClusterConfig)
+	t.Run("tls-handshake", func(t *testing.T) {
+		gate := make(chan struct{})
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			t.Error("unexpected HTTP request after stalled TLS handshake")
+		}))
+		srv.TLS = &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			<-gate
+			return nil, errors.New("test finished")
+		}}
+		srv.StartTLS()
+		defer srv.Close()
+		defer close(gate)
+		lom := &core.LOM{ObjName: "obj"}
+		b := rangeTestBackend(t, apc.AIS, srv, lom).(*AISbp)
+		client := *srv.Client()
+		tr := client.Transport.(*http.Transport).Clone()
+		tr.TLSHandshakeTimeout = 100 * time.Millisecond
+		client.Transport, client.Timeout = tr, 3*time.Second
+		b.remote[lom.Bck().Ns.UUID].bpL.Client = &client
+
+		ctx, cancel := context.WithTimeout(core.WithFirstColdRange(t.Context()), 5*time.Second)
+		defer cancel()
+		_, status, err := b.HeadObj(ctx, lom, nil)
+		t.Logf("status %d, context %v, error %v", status, ctx.Err(), err)
+		tassert.Fatalf(t, ctx.Err() == nil && status == http.StatusGatewayTimeout && cmn.IsErrRemoteGetTimeout(err), "status %d error %v", status, err)
+		msg := err.Error()
+		tassert.Fatalf(t, strings.Contains(msg, "TLS handshake timeout") && !strings.Contains(msg, "3s") &&
+			!strings.Contains(msg, "received less than") && !strings.Contains(msg, "timeout.send_file_time"), "unexpected HEAD diagnostic: %s", msg)
+	})
+
 	for _, tc := range []struct {
 		name   string
 		status int
