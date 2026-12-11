@@ -14,6 +14,7 @@ package backend
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -608,6 +609,9 @@ func (s3bp *s3bp) GetObjReader(ctx context.Context, lom *core.LOM, offset, lengt
 			etag := rangeETag(aws.ToString(obj.ETag), false)
 			version, _ := cmn.BackendHelpers.Amazon.EncodeVersion(obj.VersionId)
 			setRangeAttrs(&res, apc.AWS, aws.ToString(obj.ContentType), version, etag)
+			if awsRangeHasObjectMD5(obj, raw.Request, cloudBck.Name, svc.Options().Region, etag) {
+				res.Range.Attrs.SetCustomKey(cmn.MD5ObjMD, etag)
+			}
 			for k, v := range cmn.BackendHelpers.Amazon.EncodeMetadata(obj.Metadata) {
 				res.Range.Attrs.SetCustomKey(k, v)
 			}
@@ -617,6 +621,40 @@ func (s3bp *s3bp) GetObjReader(ctx context.Context, lom *core.LOM, offset, lengt
 		}
 	}
 	return res
+}
+
+// A 206 carries the object's ETag. Interpret it as MD5 only for single-part
+// plaintext or SSE-S3 objects at a recognized general-purpose S3 endpoint.
+func awsRangeHasObjectMD5(obj *s3.GetObjectOutput, req *http.Request, bucket, region, etag string) bool {
+	if req == nil || req.URL == nil || req.URL.Scheme != "https" || len(etag) != 32 || obj.PartsCount != nil ||
+		obj.SSECustomerAlgorithm != nil || obj.SSECustomerKeyMD5 != nil || obj.SSEKMSKeyId != nil ||
+		(obj.ServerSideEncryption != "" && obj.ServerSideEncryption != types.ServerSideEncryptionAes256) {
+		return false
+	}
+	if _, err := hex.DecodeString(etag); err != nil {
+		return false
+	}
+	// Access point aliases and directory buckets do not identify general-purpose buckets.
+	for _, suffix := range []string{"-s3alias", "--ol-s3", ".mrap", "--x-s3", "--table-s3"} {
+		if strings.HasSuffix(bucket, suffix) {
+			return false
+		}
+	}
+	if port := req.URL.Port(); port != "" && port != "443" {
+		return false
+	}
+	domain := ".amazonaws.com"
+	if strings.HasPrefix(region, "cn-") {
+		domain += ".cn"
+	}
+	host := req.URL.Hostname()
+	for _, endpoint := range [...]string{"s3.amazonaws.com", "s3." + region + domain, "s3.dualstack." + region + domain,
+		"s3-fips." + region + domain, "s3-fips.dualstack." + region + domain} {
+		if host == bucket+"."+endpoint || (host == endpoint && strings.HasPrefix(req.URL.EscapedPath(), "/"+bucket+"/")) {
+			return true
+		}
+	}
+	return false
 }
 
 func _getCustom(lom *core.LOM, obj *s3.GetObjectOutput) (md5 *cos.Cksum) {
