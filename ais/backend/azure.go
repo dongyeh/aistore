@@ -530,12 +530,14 @@ func (azbp *azbp) GetObjReader(ctx context.Context, lom *core.LOM, offset, lengt
 			lom.ObjAttrs().SetContentType(*resp.ContentType)
 		}
 		lom.SetCustomKey(cmn.SourceObjMD, apc.Azure)
+		var version string
 		if respProps.ETag != nil {
-			if etag, ok := h.EncodeETag(string(*respProps.ETag)); ok && etag != "" {
-				lom.SetCustomKey(cmn.ETag, etag)
-				lom.SetVersion(etag)
+			version, _ = h.EncodeETag(string(*respProps.ETag))
+			if version != "" {
+				lom.SetCustomKey(cmn.ETag, version)
 			}
 		}
+		lom.SetVersion(version) // a refresh can replace an object that had a version
 		if props := lom.Bprops(); props != nil && props.Features.IsSet(feat.FirstColdRange) {
 			if v := resp.LastModified; v != nil {
 				lom.SetCustomKey(cos.HdrLastModified, fmtHdrTime(v.UTC()))
