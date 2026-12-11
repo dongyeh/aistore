@@ -13,6 +13,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -1712,6 +1713,53 @@ func TestOCIStartMptMetadata(t *testing.T) {
 	}
 }
 
+func TestFirstRangeHeadCancellation(t *testing.T) {
+	for _, provider := range []string{apc.AWS, apc.AIS} {
+		t.Run(provider, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(core.WithFirstColdRange(t.Context()))
+			defer cancel()
+			srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				cancel() // after the SDK has issued HEAD, before returning headers
+				select {
+				case <-r.Context().Done():
+				case <-time.After(5 * time.Second):
+					t.Error("source HEAD outlived the canceled request")
+				}
+			}))
+			defer srv.Close()
+			lom := &core.LOM{ObjName: "obj"}
+			b := rangeTestBackend(t, provider, srv, lom)
+			_, _, err := b.HeadObj(ctx, lom, nil)
+			tassert.Fatalf(t, ctx.Err() == context.Canceled && err != nil, "expected in-flight HEAD cancellation, got %v", err)
+		})
+	}
+}
+
+func TestGCPSuffixMetadataError(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusInternalServerError} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				requests.Add(1)
+				w.Header().Set(cos.HdrContentType, cos.ContentJSON)
+				w.WriteHeader(status)
+				fmt.Fprintf(w, `{"error":{"code":%d,"message":"metadata unavailable"}}`, status)
+			}))
+			defer srv.Close()
+			lom := &core.LOM{ObjName: "object"}
+			lom.Bck().Name, lom.Bck().Provider = "bucket", apc.GCP
+			lom.Bck().Props = &cmn.Bprops{}
+			b := rangeTestBackend(t, apc.GCP, srv, lom)
+			ctx := cmn.WithNoRetry(t.Context())
+			get := b.GetObjReader(ctx, lom, 0, 0)
+			_, probe, err := b.HeadObj(core.WithFirstColdRange(ctx), lom, nil)
+			tassert.Fatalf(t, get.Err != nil && err != nil && get.ErrCode == status && probe == get.ErrCode,
+				"expected %d from GET and its probe, got %d and %d", status, get.ErrCode, probe)
+			tassert.Fatalf(t, requests.Load() == 2, "expected one metadata call per operation, got %d", requests.Load())
+		})
+	}
+}
+
 // Each adapter talks to its real SDK; only the HTTP origin is a fixture.
 func TestBackendRangeMetadata(t *testing.T) {
 	for _, provider := range []string{apc.AWS, apc.Azure, apc.GCP, apc.OCI, apc.AIS} {
@@ -1721,7 +1769,7 @@ func TestBackendRangeMetadata(t *testing.T) {
 			case apc.AWS:
 				cases = append(cases, "weak-etag", "version-id")
 			case apc.Azure:
-				cases = append(cases, "shrank", "weak-etag", "changed-revision")
+				cases = append(cases, "shrank", "weak-etag", "changed-revision", "missing-properties-etag")
 			case apc.GCP:
 				cases = append(cases, "shrank", "decompressed", "chunked", "metadata-changed", "changed-revision", "ignored-zero", "quoted-etag", "weak-etag", "overlong")
 			case apc.AIS:
@@ -1786,7 +1834,9 @@ func testBackendRangeMetadata(t *testing.T, provider, scenario string) {
 				h.Set("Content-MD5", "vkl8IWjjdPQUo1HEk3nAGg==")
 			}
 			metadata.Add(1)
-			h.Set(cos.HdrETag, `"v1"`)
+			if scenario != "missing-properties-etag" {
+				h.Set(cos.HdrETag, `"v1"`)
+			}
 			h.Set(cos.HdrContentLength, "20")
 			return
 		}
@@ -1802,7 +1852,7 @@ func testBackendRangeMetadata(t *testing.T, provider, scenario string) {
 		if provider == apc.Azure {
 			rng = r.Header.Get("X-Ms-Range")
 		}
-		if checkFill && r.Method == http.MethodGet && ((provider == apc.Azure && rng == "") || (provider == apc.OCI && rng == "bytes=0-19")) {
+		if (checkFill || scenario == "missing-properties-etag") && r.Method == http.MethodGet && ((provider == apc.Azure && rng == "") || (provider == apc.OCI && rng == "bytes=0-19")) {
 			h.Set(cos.HdrETag, `"v1"`)
 			h.Set(cos.HdrContentLength, "20")
 			if provider == apc.OCI {
@@ -1887,6 +1937,21 @@ func testBackendRangeMetadata(t *testing.T, provider, scenario string) {
 	lom := &core.LOM{ObjName: "object"}
 	lom.Bck().Name, lom.Bck().Provider = "bucket", provider
 	b := rangeTestBackend(t, provider, srv, lom)
+	if scenario == "missing-properties-etag" {
+		lom.Bck().Props = &cmn.Bprops{}
+		oa, _, err := b.HeadObj(core.WithFirstColdRange(t.Context()), lom, nil)
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, oa.Version() == "" && core.NewObjPin(provider, oa) == nil, "unexpected Properties identity: %+v", oa)
+		lom.SetVersion("stale-version")
+		fill := b.GetObjReader(t.Context(), lom, 0, 0)
+		tassert.CheckFatal(t, fill.Err)
+		defer fill.R.Close()
+		tassert.Fatalf(t, lom.ObjAttrs().Version() == "", "stale version after fill: %q", lom.ObjAttrs().Version())
+		body, err := io.ReadAll(fill.R)
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, fill.Pin == (core.ObjPin{}) && string(body) == "01234567890123456789" && reads.Load() == 1, "unexpected fill: %+v", fill)
+		return
+	}
 	if checkFill {
 		lom.Bck().Props = &cmn.Bprops{}
 		if oci, ok := b.(*ocibp); ok {
@@ -2088,6 +2153,102 @@ func rangeTestBackend(t *testing.T, provider string, srv *httptest.Server, lom *
 		return b
 	default:
 		lom.Bck().Ns.UUID = "remote-uuid"
-		return &AISbp{remote: map[string]*remAis{"remote-uuid": {uuid: "remote-uuid", bpL: api.BaseParams{URL: srv.URL, Client: srv.Client()}}}}
+		b := NewAIS(&coremock.TargetMock{}, coremock.NewStatsTracker(), true)
+		params := api.BaseParams{URL: srv.URL, Client: srv.Client()}
+		b.remote[lom.Bck().Ns.UUID] = &remAis{uuid: lom.Bck().Ns.UUID, bp: params, bpL: params}
+		return b
+	}
+}
+
+func TestFirstRemoteAISHeadTimeout(t *testing.T) {
+	cfg := cmn.GCO.Get().ClusterConfig
+	cfg.Timeout.SendFile = cos.Duration(5 * time.Second)
+	cfg.Features &^= feat.DisableGetDeadline
+	cmn.Rom.Set(&cfg)
+	defer cmn.Rom.Set(&cmn.GCO.Get().ClusterConfig)
+	t.Run("tls-handshake", func(t *testing.T) {
+		gate := make(chan struct{})
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			t.Error("unexpected HTTP request after stalled TLS handshake")
+		}))
+		srv.TLS = &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			<-gate
+			return nil, errors.New("test finished")
+		}}
+		srv.StartTLS()
+		defer srv.Close()
+		defer close(gate)
+		lom := &core.LOM{ObjName: "obj"}
+		b := rangeTestBackend(t, apc.AIS, srv, lom).(*AISbp)
+		client := *srv.Client()
+		tr := client.Transport.(*http.Transport).Clone()
+		tr.TLSHandshakeTimeout = 100 * time.Millisecond
+		client.Transport, client.Timeout = tr, 3*time.Second
+		b.remote[lom.Bck().Ns.UUID].bpL.Client = &client
+
+		ctx, cancel := context.WithTimeout(core.WithFirstColdRange(t.Context()), 5*time.Second)
+		defer cancel()
+		_, status, err := b.HeadObj(ctx, lom, nil)
+		t.Logf("status %d, context %v, error %v", status, ctx.Err(), err)
+		tassert.Fatalf(t, ctx.Err() == nil && status == http.StatusGatewayTimeout && cmn.IsErrRemoteGetTimeout(err), "status %d error %v", status, err)
+		msg := err.Error()
+		tassert.Fatalf(t, strings.Contains(msg, "TLS handshake timeout") && !strings.Contains(msg, "3s") &&
+			!strings.Contains(msg, "received less than") && !strings.Contains(msg, "timeout.send_file_time"), "unexpected HEAD diagnostic: %s", msg)
+	})
+
+	for _, tc := range []struct {
+		name                      string
+		status                    int
+		marked                    bool
+		slow                      bool
+		disableBudget, zeroBudget bool
+	}{
+		{"marked-success", http.StatusOK, true, false, false, false},
+		{"marked-budget-disabled", http.StatusOK, true, false, true, false},
+		{"marked-budget-zero", http.StatusOK, true, false, false, true},
+		{"marked-long-client-timeout", http.StatusGatewayTimeout, true, true, false, false},
+		{"ordinary-short-client-timeout", http.StatusRequestTimeout, false, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := cfg
+			if tc.disableBudget {
+				settings.Features |= feat.DisableGetDeadline
+			}
+			if tc.zeroBudget {
+				settings.Timeout.SendFile = 0
+			}
+			cmn.Rom.Set(&settings)
+			defer cmn.Rom.Set(&cfg)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.slow {
+					<-r.Context().Done()
+					return
+				}
+				time.Sleep(50 * time.Millisecond)
+				w.Header().Set(cos.HdrContentLength, "16777216")
+			}))
+			defer srv.Close()
+			lom := &core.LOM{ObjName: "obj"}
+			b := rangeTestBackend(t, apc.AIS, srv, lom).(*AISbp)
+			remote := b.remote[lom.Bck().Ns.UUID]
+			short, long := *srv.Client(), *srv.Client()
+			short.Timeout, long.Timeout = 10*time.Millisecond, time.Second
+			if tc.slow {
+				long.Timeout = 50 * time.Millisecond
+			}
+			remote.bp.Client, remote.bpL.Client = &short, &long
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			if tc.marked {
+				ctx = core.WithFirstColdRange(ctx)
+			}
+			oa, status, err := b.HeadObj(ctx, lom, nil)
+			if tc.status == http.StatusOK {
+				tassert.CheckFatal(t, err)
+				tassert.Fatalf(t, oa.Size == 16777216, "size %d", oa.Size)
+			} else {
+				tassert.Fatalf(t, err != nil && status == tc.status && ctx.Err() == nil && (tc.marked == cmn.IsErrRemoteGetTimeout(err)), "status %d err %v", status, err)
+			}
+		})
 	}
 }

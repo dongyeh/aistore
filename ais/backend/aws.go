@@ -410,6 +410,7 @@ func (*s3bp) HeadObj(ctx context.Context, lom *core.LOM, oreq *http.Request) (oa
 	var (
 		svc        *s3.Client
 		headOutput *s3.HeadObjectOutput
+		headCtx    = context.Background()
 		h          = cmn.BackendHelpers.Amazon
 		cloudBck   = lom.Bck().RemoteBck()
 		sessConf   = sessConf{bck: cloudBck}
@@ -434,8 +435,11 @@ func (*s3bp) HeadObj(ctx context.Context, lom *core.LOM, oreq *http.Request) (oa
 	if err != nil {
 		return nil, 0, err
 	}
-	// (ctx: for call options only)
-	headOutput, err = svc.HeadObject(context.Background(), &s3.HeadObjectInput{
+	// Ordinary HEAD keeps its existing lifetime. The suffix probe belongs to the client GET.
+	if core.IsFirstColdRange(ctx) {
+		headCtx = ctx
+	}
+	headOutput, err = svc.HeadObject(headCtx, &s3.HeadObjectInput{
 		Bucket: aws.String(cloudBck.Name),
 		Key:    aws.String(lom.ObjName),
 	}, awsCallOpts(ctx)...)

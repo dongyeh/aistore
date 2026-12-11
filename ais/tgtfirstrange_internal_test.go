@@ -9,6 +9,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/core"
@@ -98,13 +100,18 @@ func TestFirstRangeBudgets(t *testing.T) {
 		t.Fatal("full table displaced an active entry")
 	}
 }
-func TestExplicitFirstRange(t *testing.T) {
-	for _, span := range []string{"bytes=-524288", "bytes=0-", "bytes=1-0", "bytes=0-1,3-4", "bytes=0-4194304", "bytes=0-9223372036854775808", "bytes=+2-3"} {
-		if length, _ := explicitFirstRange(span); length != 0 {
+func TestParseFirstRange(t *testing.T) {
+	for _, span := range []string{"bytes=-0", "bytes=-", "bytes=--1", "bytes=-4194305", "bytes=-9223372036854775808", "bytes=0-", "bytes=1-0", "bytes=0-1,3-4", "bytes=0-4194304", "bytes=0-9223372036854775808", "bytes=+2-3"} {
+		if length, _ := parseFirstRange(span); length != 0 {
 			t.Fatal(span)
 		}
 	}
-	if length, offset := explicitFirstRange("bytes=1-4194304"); length != firstRangeMax || offset != 1 {
+	for _, n := range []int64{1, 524288, firstRangeMax} {
+		if length, offset := parseFirstRange("bytes=-" + strconv.FormatInt(n, 10)); length != n || offset != -n {
+			t.Fatal(n, length, offset)
+		}
+	}
+	if length, offset := parseFirstRange("bytes=1-4194304"); length != firstRangeMax || offset != 1 {
 		t.Fatal(length, offset)
 	}
 }
@@ -148,6 +155,35 @@ func TestFirstRangeBody(t *testing.T) {
 	for _, code := range []int{429, 503} {
 		if isFirstRangeThrottle(context.Background(), code, nil) || !isFirstRangeThrottle(core.WithFirstColdRange(t.Context()), code, nil) {
 			t.Fatal(code)
+		}
+	}
+}
+
+func TestFirstSuffixPin(t *testing.T) {
+	for _, tc := range []struct {
+		provider, version, tag, native string
+		want                           *core.ObjPin
+	}{
+		{apc.AWS, "version", "strong", "", &core.ObjPin{ETag: "strong"}},
+		{apc.AWS, "version", `W/"weak"`, "", nil},
+		{apc.AWS, "null", "", "", nil},
+		{apc.GCP, "7", "opaque", "", &core.ObjPin{Version: "7"}},
+		{apc.GCP, "0", "opaque", "", nil},
+		{apc.Azure, "", "strong", "", &core.ObjPin{ETag: "strong"}},
+		{apc.OCI, "", "strong", "", &core.ObjPin{ETag: "strong"}},
+		{apc.OCI, "", "bad tag", "", nil},
+		{apc.AIS, "custom", "opaque", "", nil},
+		{apc.AIS, "custom", "opaque", "native", &core.ObjPin{Version: "native", ETag: "opaque"}},
+	} {
+		var oa cmn.ObjAttrs
+		oa.SetVersion(tc.native)
+		oa.SetCustomKey(cmn.VersionObjMD, tc.version)
+		if tc.tag != "" {
+			oa.SetCustomKey(cmn.ETag, tc.tag)
+		}
+		p := firstSuffixPin(tc.provider, &oa)
+		if (p == nil) != (tc.want == nil) || (p != nil && *p != *tc.want) {
+			t.Errorf("%s %q %q %q: got %v, want %+v", tc.provider, tc.version, tc.tag, tc.native, p, tc.want)
 		}
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/NVIDIA/aistore/api"
@@ -104,12 +105,14 @@ func TestHeadObjectV2Size(t *testing.T) {
 	}
 }
 
-type resetOnceTransport struct{ calls int }
+type resetOnceTransport struct{ calls atomic.Int32 }
 
-func (rt *resetOnceTransport) RoundTrip(*http.Request) (*http.Response, error) {
-	rt.calls++
-	if rt.calls == 1 {
+func (rt *resetOnceTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if rt.calls.Add(1) == 1 {
 		return nil, syscall.ECONNRESET
+	}
+	if req.Method == http.MethodHead {
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
 	}
 	return &http.Response{StatusCode: http.StatusPartialContent, Body: io.NopCloser(strings.NewReader("a")), ContentLength: 1}, nil
 }
@@ -125,20 +128,52 @@ func TestFirstColdRangeSoftRetry(t *testing.T) {
 		{"no-retry-only", cmn.WithNoRetry(ctx), 2},
 		{"first-cold-range", cmn.WithFirstColdRange(ctx), 1},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			rt := &resetOnceTransport{}
-			bp := api.BaseParams{Client: &http.Client{Transport: rt}, URL: "http://example.invalid"}
-			bck := cmn.Bck{Name: "bucket", Provider: apc.AIS}
-			r, _, err := api.GetObjectReaderWithAttrs(bp, bck, "object", &api.GetArgs{Context: tc.ctx, Header: http.Header{"Range": {"bytes=0-0"}}})
-			if r != nil {
-				r.Close()
-			}
-			tassert.Fatalf(t, rt.calls == tc.calls, "got %d attempts, want %d", rt.calls, tc.calls)
-			if tc.calls == 1 {
-				tassert.Fatalf(t, errors.Is(err, syscall.ECONNRESET), "expected connection reset, got %v", err)
-			} else {
-				tassert.CheckFatal(t, err)
-			}
-		})
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			t.Run(method+"/"+tc.name, func(t *testing.T) {
+				rt := &resetOnceTransport{}
+				bp := api.BaseParams{Client: &http.Client{Transport: rt}, URL: "http://example.invalid"}
+				bck := cmn.Bck{Name: "bucket", Provider: apc.AIS}
+				var err error
+				if method == http.MethodHead {
+					_, err = api.HeadObjectV2Context(tc.ctx, bp, bck, "object", apc.GetPropsSize, api.HeadArgs{})
+				} else {
+					var r io.ReadCloser
+					r, _, err = api.GetObjectReaderWithAttrs(bp, bck, "object", &api.GetArgs{Context: tc.ctx, Header: http.Header{"Range": {"bytes=0-0"}}})
+					if r != nil {
+						r.Close()
+					}
+				}
+				tassert.Fatalf(t, int(rt.calls.Load()) == tc.calls, "got %d attempts, want %d", rt.calls.Load(), tc.calls)
+				if tc.calls == 1 {
+					tassert.Fatalf(t, errors.Is(err, syscall.ECONNRESET), "expected connection reset, got %v", err)
+				} else {
+					tassert.CheckFatal(t, err)
+				}
+			})
+		}
 	}
+}
+
+func TestHeadObjectV2CancelDuringBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		rt := &resetOnceTransport{}
+		bp := api.BaseParams{URL: "http://ais.invalid", Client: &http.Client{Transport: rt}}
+		bck := cmn.Bck{Name: "bucket", Provider: apc.AIS}
+		done := make(chan error, 1)
+		go func() {
+			_, err := api.HeadObjectV2Context(ctx, bp, bck, "object", "", api.HeadArgs{})
+			done <- err
+		}()
+
+		synctest.Wait() // First attempt failed; the SDK is waiting to retry.
+		tassert.Fatalf(t, rt.calls.Load() == 1, "expected one HEAD attempt, got %d", rt.calls.Load())
+		start := time.Now()
+		cancel()
+		err := <-done
+		tassert.Fatalf(t, errors.Is(err, context.Canceled), "expected context cancellation, got %v", err)
+		tassert.Fatalf(t, time.Since(start) == 0, "HEAD waited %v of virtual time after cancellation", time.Since(start))
+		tassert.Fatalf(t, rt.calls.Load() == 1, "unexpected retry after cancellation: %d attempts", rt.calls.Load())
+	})
 }

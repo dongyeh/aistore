@@ -334,6 +334,10 @@ func (gsbp *gsbp) HeadObj(ctx context.Context, lom *core.LOM, _ *http.Request) (
 	}
 	attrs, err := gcsBucket(ctx, client, cloudBck.Name).Object(lom.ObjName).Attrs(ctx)
 	if err != nil {
+		if core.IsFirstColdRange(ctx) {
+			code, err := gcpReadAttrsErr(err, cloudBck)
+			return nil, code, err
+		}
 		ecode, errV := gcpObjErr(ctx, client, err, cloudBck)
 		return nil, ecode, errV
 	}
@@ -417,10 +421,7 @@ func (gsbp *gsbp) GetObjReader(ctx context.Context, lom *core.LOM, offset, lengt
 	}
 	attrs, res.Err = o.Attrs(ctx)
 	if res.Err != nil {
-		res.ErrCode, res.Err = gcpErrorToAISError(res.Err, cloudBck)
-		if res.ErrCode == http.StatusPreconditionFailed {
-			res.Err = cos.NewErrPreconditionFailed(res.Err)
-		}
+		res.ErrCode, res.Err = gcpReadAttrsErr(res.Err, cloudBck)
 		return res
 	}
 
@@ -870,6 +871,15 @@ func gcpErrorToAISError(gcpError error, bck *cmn.Bck) (int, error) {
 // (compare w/ _awsErr)
 func _gcpErr(gcpError error) error {
 	return errors.New(gcpErrPrefix + "[" + gcpError.Error() + "]")
+}
+
+// Object attribute lookups performed on behalf of GET share its error semantics.
+func gcpReadAttrsErr(err error, bck *cmn.Bck) (int, error) {
+	code, err := gcpErrorToAISError(err, bck)
+	if code == http.StatusPreconditionFailed {
+		err = cos.NewErrPreconditionFailed(err)
+	}
+	return code, err
 }
 
 func gcpObjErr(ctx context.Context, gcpClient *storage.Client, objErr error, bck *cmn.Bck) (int, error) {

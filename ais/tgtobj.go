@@ -753,14 +753,22 @@ func (goi *getOI) getObject() (ecode int, err error) {
 // is under rlock
 func (goi *getOI) get() (ecode int, err error) {
 	var (
-		uplock      *_uplock
-		cs          fs.CapStatus
-		doubleCheck bool
-		retried     bool
-		initialMiss bool
-		cold        bool
+		uplock         *_uplock
+		suffixFallback context.Context
+		cs             fs.CapStatus
+		doubleCheck    bool
+		retried        bool
+		initialMiss    bool
+		suffixChecked  bool
+		cold           bool
 	)
 do: // retry uplock or ec-recovery, the latter only once
+	if suffixFallback != nil {
+		if err := suffixFallback.Err(); err != nil {
+			goi.remoteOnly = true // canceled before loading local metadata
+			return http.StatusRequestTimeout, err
+		}
+	}
 	goi.verchanged = false
 
 	err = goi.lom.Load(true /*cache it*/, true /*locked*/)
@@ -849,8 +857,10 @@ do: // retry uplock or ec-recovery, the latter only once
 			return http.StatusInsufficientStorage, cs.Err()
 		}
 
-		// try upgrading rlock => wlock
-		if !goi.lom.UpgradeLock() {
+		firstRange := initialMiss && !suffixChecked && !goi.dpq.isETLSource && goi.lom.IsFeatureSet(feat.FirstColdRange)
+		suffix := firstRange && strings.HasPrefix(goi.ranges.Range, "bytes=-")
+		// A suffix is admitted under the read lock. Only a regular fill or an explicit first read needs the write lock.
+		if !suffix && !goi.lom.UpgradeLock() {
 			if uplock == nil {
 				uplock = newUplock(config, goi.ltime)
 				nlog.Warningln(uplockWarn, goi.lom.String())
@@ -862,18 +872,30 @@ do: // retry uplock or ec-recovery, the latter only once
 			goto do // repeat
 		}
 
-		if initialMiss && !goi.dpq.isETLSource && goi.lom.IsFeatureSet(feat.FirstColdRange) {
+		if firstRange {
 			key := firstRangeKey{bid: goi.lom.Bprops().BID, name: goi.lom.Uname()}
 			length, offset, tracked, first := goi.admitFirstRange(bp, key)
+			if tracked {
+				defer func() { goi.t.firstRanges.finish(key, mono.NanoTime()) }()
+			}
 			if first {
 				done, code, er := goi.tryFirstRange(bp, offset, length)
 				if done {
-					goi.t.firstRanges.finish(key, mono.NanoTime())
 					return code, er
 				}
 			}
-			if tracked {
-				defer func() { goi.t.firstRanges.finish(key, mono.NanoTime()) }()
+			if suffix {
+				suffixChecked = true // never admit this request again on fallback
+				if goi.unlocked {
+					suffixFallback = goi.req.Context() // recheck after this or any later lock wait
+					if err := goi.relockAfterSuffix(suffixFallback); err != nil {
+						goi.remoteOnly = true
+						return http.StatusRequestTimeout, err
+					}
+					goi.unlocked = false
+				}
+				cold = false
+				goto do // another reader may have filled the object during the probe
 			}
 		}
 		if ecode, err = goi.coldGet(bp, config); err != nil || goi.unlocked {

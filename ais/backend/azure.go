@@ -393,10 +393,12 @@ func (azbp *azbp) HeadObj(ctx context.Context, lom *core.LOM, _ *http.Request) (
 	oa.SetCustomKey(cmn.SourceObjMD, apc.Azure)
 	oa.Size = responseLength(resp.ContentLength)
 
-	etag, _ := h.EncodeETag(string(*resp.ETag))
-	oa.SetCustomKey(cmn.ETag, etag)
-
-	oa.SetVersion(etag) // TODO #200224
+	if resp.ETag != nil {
+		if etag, ok := h.EncodeETag(string(*resp.ETag)); ok && etag != "" {
+			oa.SetCustomKey(cmn.ETag, etag)
+			oa.SetVersion(etag)
+		}
+	}
 
 	if md5, _ := h.EncodeCksum(resp.ContentMD5); md5 != "" {
 		oa.SetCustomKey(cmn.MD5ObjMD, md5)
@@ -531,10 +533,14 @@ func (azbp *azbp) GetObjReader(ctx context.Context, lom *core.LOM, offset, lengt
 			lom.ObjAttrs().SetContentType(*resp.ContentType)
 		}
 		lom.SetCustomKey(cmn.SourceObjMD, apc.Azure)
-		etag, _ := h.EncodeETag(string(*respProps.ETag))
-		lom.SetCustomKey(cmn.ETag, etag)
-
-		lom.SetVersion(etag) // TODO #200224
+		var version string
+		if respProps.ETag != nil {
+			version, _ = h.EncodeETag(string(*respProps.ETag))
+			if version != "" {
+				lom.SetCustomKey(cmn.ETag, version)
+			}
+		}
+		lom.SetVersion(version) // a refresh can replace an object that had a version
 		if props := lom.Bprops(); props != nil && props.Features.IsSet(feat.FirstColdRange) {
 			if v := resp.LastModified; v != nil {
 				lom.SetCustomKey(cos.HdrLastModified, fmtHdrTime(v.UTC()))
@@ -548,7 +554,7 @@ func (azbp *azbp) GetObjReader(ctx context.Context, lom *core.LOM, offset, lengt
 			res.ExpCksum = cos.NewCksum(cos.ChecksumMD5, md5)
 		}
 		// a changed response cannot seed parallel reads from the earlier properties
-		if resp.ETag != nil && *resp.ETag == *respProps.ETag {
+		if respProps.ETag != nil && resp.ETag != nil && *resp.ETag == *respProps.ETag {
 			res.Pin.Init(apc.Azure, lom.ObjAttrs())
 		}
 	}

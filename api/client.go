@@ -239,10 +239,14 @@ func (reqParams *ReqParams) do() (resp *http.Response, err error) {
 			IsClient:  true,
 		}
 	)
-	if req.Method == http.MethodGet && cmn.IsFirstColdRange(ctx) {
+	if (req.Method == http.MethodGet || req.Method == http.MethodHead) && cmn.IsFirstColdRange(ctx) {
 		args.SoftErr = 0
 	}
-	_, err = args.Do()
+	if req.Method == http.MethodHead && reqParams.ctx != nil {
+		_, err = args.DoContext(reqParams.ctx)
+	} else {
+		_, err = args.Do()
+	}
 	resp = rr.resp
 
 	// handle response

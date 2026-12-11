@@ -7,6 +7,7 @@
 package cmn
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -42,7 +43,10 @@ type (
 	}
 )
 
-func (args *RetryArgs) Do() (ecode int, err error) {
+func (args *RetryArgs) Do() (int, error) { return args.DoContext(context.Background()) }
+
+// DoContext allows cancellation during retry backoff.
+func (args *RetryArgs) DoContext(ctx context.Context) (ecode int, err error) {
 	var (
 		hardErrCnt, softErrCnt, iter int
 		lastErr                      error
@@ -95,7 +99,15 @@ func (args *RetryArgs) Do() (ecode int, err error) {
 		if hardErrCnt > args.HardErr || softErrCnt > args.SoftErr {
 			break
 		}
-		time.Sleep(sleep)
+		if ctx.Done() == nil {
+			time.Sleep(sleep)
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return ecode, ctx.Err()
+		case <-time.After(sleep):
+		}
 	}
 	// Quiet: print once the summary (Verbose: no need)
 	if args.Verbosity == RetryLogQuiet {

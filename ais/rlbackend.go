@@ -71,8 +71,15 @@ func (bp *rlbackend) HeadObj(ctx context.Context, lom *core.LOM, origReq *http.R
 	//
 	// pace the request when the limiter is active - here and elsewhere
 	//
-	arl := bp.acquire(lom.Bck(), http.MethodHead)
+	arl, err := bp.acquireRead(ctx, lom.Bck(), http.MethodHead)
+	if err != nil {
+		return nil, 0, err
+	}
 	oa, ecode, err = bp.Backend.HeadObj(ctx, lom, origReq)
+	if arl != nil && isFirstRangeThrottle(ctx, ecode, err) {
+		arl.Activate()
+		return
+	}
 	if err == nil || arl == nil || !cmn.IsErrTooManyRequests(err) {
 		return
 	}
@@ -130,7 +137,10 @@ func (bp *rlbackend) GetObjReader(ctx context.Context, lom *core.LOM, offset, le
 		}
 	}
 
-	arl := bp.acquire(lom.Bck(), http.MethodGet)
+	arl, err := bp.acquireRead(ctx, lom.Bck(), http.MethodGet)
+	if err != nil {
+		return core.GetReaderResult{Err: err}
+	}
 	res = bp.Backend.GetObjReader(ctx, lom, offset, length, pin...)
 	if arl != nil && isFirstRangeThrottle(ctx, res.ErrCode, res.Err) {
 		arl.Activate()
@@ -218,10 +228,23 @@ func rateKey(bck *meta.Bck, verb string) backendRateKey {
 	return backendRateKey{uname: bck.HashUname(verb), interval: conf.Interval, maxTokens: conf.MaxTokens, retries: conf.NumRetries}
 }
 
-func (bp *rlbackend) acquire(bck *meta.Bck, verb string) (arl *cos.AdaptRateLim) {
+func (bp *rlbackend) acquire(bck *meta.Bck, verb string) *cos.AdaptRateLim {
+	arl, _ := bp.acquireCtx(context.Background(), bck, verb)
+	return arl
+}
+
+// Only the suffix probe and its data GET use the request's lifetime while queued.
+func (bp *rlbackend) acquireRead(ctx context.Context, bck *meta.Bck, verb string) (*cos.AdaptRateLim, error) {
+	if core.IsFirstColdRange(ctx) && (verb == http.MethodHead || ctx.Value(firstSuffixGETKey{}) != nil) {
+		return bp.acquireCtx(ctx, bck, verb)
+	}
+	return bp.acquire(bck, verb), nil
+}
+
+func (bp *rlbackend) acquireCtx(ctx context.Context, bck *meta.Bck, verb string) (*cos.AdaptRateLim, error) {
 	conf := &bck.Props.RateLimit.Backend
 	if !conf.On() {
-		return nil
+		return nil, ctx.Err()
 	}
 	var (
 		key   = rateKey(bck, verb)
@@ -232,17 +255,15 @@ func (bp *rlbackend) acquire(bck *meta.Bck, verb string) (arl *cos.AdaptRateLim)
 		// concurrent workers on the same (bucket, verb)
 		v, _ = bp.t.ratelim.LoadOrStore(key, bck.NewBackendRateLim(smap.CountActiveTs()))
 	}
-	arl = v.(*cos.AdaptRateLim)
+	arl := v.(*cos.AdaptRateLim)
 
 	// on-demand: not pacing until activated (see retry)
 	if !conf.Enabled && !arl.IsActive() {
 		arl.Touch()
-		return arl
+		return arl, ctx.Err()
 	}
 
-	// TODO: make acquisition context-aware so cancellation interrupts token waits
-	arl.RetryAcquire(time.Second)
-	return arl
+	return arl, arl.RetryAcquireContext(ctx, time.Second)
 }
 
 // retry: back off and repeat `cb` while the remote keeps responding 429/503

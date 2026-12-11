@@ -569,7 +569,12 @@ func headobj(reqParams *ReqParams, noprops bool) (*cmn.ObjectProps, error) {
 //
 //	props := apc.JoinProps(apc.GetPropsSize, apc.GetPropsChecksum)
 //	opV2, err := api.HeadObjectV2(bp, bck, objName, props, args)
-func HeadObjectV2(bp BaseParams, bck cmn.Bck, objName, props string, args HeadArgs) (op *cmn.ObjectPropsV2, err error) {
+func HeadObjectV2(bp BaseParams, bck cmn.Bck, objName, props string, args HeadArgs) (*cmn.ObjectPropsV2, error) {
+	return HeadObjectV2Context(context.Background(), bp, bck, objName, props, args)
+}
+
+// HeadObjectV2Context is HeadObjectV2 with cancellation of the request and its retry wait.
+func HeadObjectV2Context(ctx context.Context, bp BaseParams, bck cmn.Bck, objName, props string, args HeadArgs) (op *cmn.ObjectPropsV2, err error) {
 	q := qalloc()
 	bck.SetQuery(q)
 	q.Set(apc.QparamFltPresence, strconv.Itoa(args.FltPresence))
@@ -591,6 +596,7 @@ func HeadObjectV2(bp BaseParams, bck cmn.Bck, objName, props string, args HeadAr
 	reqParams := AllocRp()
 	bp.Method = http.MethodHead
 	{
+		reqParams.ctx = ctx
 		reqParams.BaseParams = bp
 		reqParams.Path = apc.URLPathObjects.Join(bck.Name, objName)
 		reqParams.Query = q
