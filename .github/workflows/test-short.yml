@@ -14,9 +14,9 @@ jobs:
       matrix:
         include:
           - name: PR2
-            sha: 4573f78d7cce1e6f672020b4e0850a2a7f99b297
+            sha: ae01940e5c48f042f32ad2a187b797b6a81f337c
           - name: PR3
-            sha: 31717bfaff3377c7694bba56d53f7a2f63373203
+            sha: c7a157aba7c345c5d12cf549855986a1e7030b88
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v7
@@ -41,11 +41,15 @@ jobs:
           CANDIDATE: ${{ matrix.name }}
         run: |
           set -eo pipefail
-          go test -count=1 -json -race -tags='debug etl aws gcp azure oci' ./ais ./ais/backend ./api -run '^Test(NativeHeadSize(ByProvider)?$|First|BackendRangeMetadata|GCPSuffixMetadataError|HeadObjectV2CancelDuringBackoff)' | tee "$RUNNER_TEMP/tests.jsonl"
+          go test -count=1 -json -race -tags='debug etl aws gcp azure oci' ./ais ./ais/backend ./api ./cmn/tests -run '^Test(CheckEq$|AWSFirstRangeObjectMD5$|NativeHeadSize(ByProvider)?$|First|BackendRangeMetadata|GCPSuffixMetadataError|HeadObjectV2CancelDuringBackoff)' | tee "$RUNNER_TEMP/tests.jsonl"
           python3 - <<'PY'
           import json, os, pathlib
           package = 'github.com/NVIDIA/aistore/'
           want = {
+            ('cmn/tests','TestCheckEq/unknown-size-etag'),
+            ('cmn/tests','TestCheckEq/unknown-size-no-identity'),
+            ('ais/backend','TestAWSFirstRangeObjectMD5/fips-dualstack'),
+            ('ais/backend','TestAWSFirstRangeObjectMD5/sse-kms'),
             ('ais','TestNativeHeadSize'),
             ('ais','TestNativeHeadSizeByProvider'),
             ('ais','TestNativeHeadSize/cold/v1'),
@@ -62,6 +66,8 @@ jobs:
           }
           if os.environ['CANDIDATE'] == 'PR3':
             want.update({
+              ('ais/backend','TestFirstRemoteAISHeadTimeout/marked-budget-disabled'),
+              ('ais/backend','TestFirstRemoteAISHeadTimeout/marked-budget-zero'),
               ('ais','TestFirstSuffixCancelWhileRelocking'),
               ('ais','TestFirstSuffixCancelWhileRelocking/published'),
               ('ais','TestFirstSuffixReleasesReservations'),
