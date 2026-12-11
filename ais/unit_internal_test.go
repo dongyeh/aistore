@@ -1270,6 +1270,101 @@ func TestFirstRangeTokenWait(t *testing.T) {
 	}
 }
 
+func TestNativeHeadSizeByProvider(t *testing.T) {
+	for _, provider := range []string{apc.AWS, apc.Azure, apc.GCP} {
+		bck := meta.NewBck("bucket", provider, cmn.NsGlobal)
+		for _, size := range []int64{cos.ContentLengthUnknown, 0, 17} {
+			err := checkNativeHeadSize(bck, &cmn.ObjAttrs{Size: size})
+			wantErr := size < 0 && provider != apc.GCP
+			tassert.Fatalf(t, (err != nil) == wantErr, "%s size %d: %v", provider, size, err)
+		}
+	}
+}
+
+type unknownHeadSizeBackend struct{ core.Backend }
+
+func (unknownHeadSizeBackend) MetricName(name string) string { return name }
+
+func (unknownHeadSizeBackend) HeadObj(context.Context, *core.LOM, *http.Request) (*cmn.ObjAttrs, int, error) {
+	attrs := &cmn.ObjAttrs{Size: cos.ContentLengthUnknown}
+	attrs.SetCustomKey(cmn.ETag, "same-tag")
+	return attrs, 0, nil
+}
+
+func seedHeadObject(t *testing.T, bck *meta.Bck, name string, size int) {
+	t.Helper()
+	lom := &core.LOM{ObjName: name}
+	tassert.CheckFatal(t, lom.InitBck(bck))
+	lom.Lock(true)
+	defer lom.Unlock(true)
+	f, err := lom.Create()
+	tassert.CheckFatal(t, err)
+	_, err = f.Write(make([]byte, size))
+	tassert.CheckFatal(t, err)
+	tassert.CheckFatal(t, f.Close())
+	lom.SetSize(int64(size))
+	lom.SetAtimeUnix(time.Now().UnixNano())
+	lom.SetCustomKey(cmn.ETag, "same-tag")
+	tassert.CheckFatal(t, lom.PersistMain(false))
+}
+
+func TestNativeHeadSize(t *testing.T) {
+	cmn.InitObjProps2Hdr() // same property-to-header table as the running target
+	cfg := cmn.GCO.BeginUpdate()
+	providers := cfg.Backend.Providers
+	cfg.Backend.Providers = map[string]cmn.Ns{apc.AWS: cmn.NsGlobal}
+	cmn.GCO.CommitUpdate(cfg)
+	oldBMD, oldBackends := mockTarget.owner.bmd.get(), mockTarget.bps
+	t.Cleanup(func() {
+		mockTarget.owner.bmd.put(oldBMD)
+		mockTarget.bps = oldBackends
+		cfg := cmn.GCO.BeginUpdate()
+		cfg.Backend.Providers = providers
+		cmn.GCO.CommitUpdate(cfg)
+	})
+
+	bck := meta.NewBck("head-size-"+cos.GenUUID(), apc.AWS, cmn.NsGlobal)
+	bmd := oldBMD.clone()
+	bmd.add(bck, &cmn.Bprops{Cksum: cmn.CksumConf{Type: cos.ChecksumNone}})
+	mockTarget.owner.bmd.put(bmd)
+	mockTarget.bps = backends{apc.AWS: unknownHeadSizeBackend{}}
+	for _, err := range fs.CreateBucket(bck.Bucket(), false) {
+		tassert.CheckFatal(t, err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		size int // -1 leaves the object cold
+		code int // handlers return 0 on success
+	}{
+		{"cold", -1, http.StatusBadGateway},
+		{"resident-empty", 0, 0},
+		{"resident-nonempty", 17, http.StatusConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.size >= 0 {
+				seedHeadObject(t, bck, tc.name, tc.size)
+			}
+			for _, v := range []string{"v1", "v2"} {
+				t.Run(v, func(t *testing.T) {
+					req := httptest.NewRequest(http.MethodHead, "/", http.NoBody)
+					hdr := make(http.Header)
+					head, q := mockTarget.objHead, dpq{latestVer: true}
+					if v == "v2" {
+						head = mockTarget.objHeadV2
+						q.m = cos.StrKVs{apc.QparamProps: apc.GetPropsSize}
+					}
+					code, err := head(req, hdr, &q, bck, &core.LOM{ObjName: tc.name})
+					tassert.Fatalf(t, code == tc.code && (err == nil) == (code == 0), "code %d, err %v", code, err)
+					if code == 0 {
+						tassert.Fatalf(t, hdr.Get(cos.HdrContentLength) == "0", "expected local size 0, got %v", hdr)
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestRLBackendHeadReturnsRetryError(t *testing.T) {
 	lom := core.AllocLOM("rate-limit-head-retry-error")
 	defer core.FreeLOM(lom)

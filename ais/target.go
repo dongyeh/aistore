@@ -1575,6 +1575,9 @@ func (t *target) objHead(r *http.Request, whdr http.Header, dpq *dpq, bck *meta.
 				return http.StatusConflict, cmn.NewErrRemoteMetadataMismatch(e)
 			}
 		case !exists:
+			if err := checkNativeHeadSize(bck, oa); err != nil {
+				return http.StatusBadGateway, err
+			}
 			// NOTE: Present stays false after cold HEAD (not cached locally)
 			op.ObjAttrs = *oa // use remote attrs
 			op.ObjAttrs.Atime = 0

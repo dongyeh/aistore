@@ -101,6 +101,9 @@ func (t *target) objHeadV2(r *http.Request, whdr http.Header, dpq *dpq, bck *met
 			}
 			oah = lom.ObjAttrs()
 		} else {
+			if err := checkNativeHeadSize(bck, oa); err != nil {
+				return http.StatusBadGateway, err
+			}
 			oa.Atime = 0
 			oah = oa
 		}
@@ -121,6 +124,16 @@ func (t *target) objHeadV2(r *http.Request, whdr http.Header, dpq *dpq, bck *met
 		cos.NamedVal64{Name: stats.HeadLatencyTotal, Value: delta, VarLabs: vlabs},
 	)
 	return 0, nil
+}
+
+// Native HEAD must serialize a size, including zero. S3 can omit an unknown length.
+func checkNativeHeadSize(bck *meta.Bck, attrs *cmn.ObjAttrs) error {
+	if attrs.Size < 0 {
+		if remote := bck.RemoteBck(); remote != nil && (remote.Provider == apc.AWS || remote.Provider == apc.Azure) {
+			return fmt.Errorf("%s object HEAD returned no valid Content-Length", remote.Provider)
+		}
+	}
+	return nil
 }
 
 // remote-owned metadata (cmn.ObjAttrs.SyncRemote) - remote wins
