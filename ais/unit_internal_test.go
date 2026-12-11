@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1190,7 +1191,7 @@ func TestNativeHeadSize(t *testing.T) {
 	}{
 		{"cold", -1, http.StatusBadGateway},
 		{"resident-empty", 0, 0},
-		{"resident-nonempty", 17, http.StatusConflict},
+		{"resident-nonempty", 17, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.size >= 0 {
@@ -1208,7 +1209,7 @@ func TestNativeHeadSize(t *testing.T) {
 					code, err := head(req, hdr, &q, bck, &core.LOM{ObjName: tc.name})
 					tassert.Fatalf(t, code == tc.code && (err == nil) == (code == 0), "code %d, err %v", code, err)
 					if code == 0 {
-						tassert.Fatalf(t, hdr.Get(cos.HdrContentLength) == "0", "expected local size 0, got %v", hdr)
+						tassert.Fatalf(t, hdr.Get(cos.HdrContentLength) == strconv.Itoa(tc.size), "expected local size %d, got %v", tc.size, hdr)
 					}
 				})
 			}

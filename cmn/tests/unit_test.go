@@ -311,6 +311,8 @@ func TestCheckEq(t *testing.T) {
 		{"cross-type-etag", md{ty: cos.ChecksumCRC32C, val: crc, tag: etag}, md{ty: cos.ChecksumCesXxh, val: xxh, tag: etag}, true},
 
 		// other
+		{"unknown-size-etag", md{size: 17, tag: etag}, md{size: cos.ContentLengthUnknown, tag: etag}, false},
+		{"unknown-size-no-identity", md{size: 17}, md{size: cos.ContentLengthUnknown}, false},
 		{"size", md{size: 1, ver: "1", tag: etag}, md{size: 2, ver: "1", tag: etag}, false},
 		{"version", md{ver: "1", tag: etag}, md{ver: "2", tag: etag}, false},
 		{"etag", md{tag: etag}, md{tag: "f8b4d2e6a1c3059f8b4d2e6a1c3059ff"}, false},

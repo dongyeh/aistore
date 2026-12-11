@@ -1571,7 +1571,7 @@ func (t *target) objHead(r *http.Request, whdr http.Header, dpq *dpq, bck *meta.
 		switch {
 		case exists && latest:
 			// verify local matches remote (compare with lom.CheckRemoteMD)
-			if e := op.ObjAttrs.CheckEq(oa); e != nil {
+			if e := lom.CheckRemoteHeadEq(oa); e != nil {
 				return http.StatusConflict, cmn.NewErrRemoteMetadataMismatch(e)
 			}
 		case !exists:
