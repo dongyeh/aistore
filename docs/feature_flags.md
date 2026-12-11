@@ -352,3 +352,24 @@ The bucket setting takes effect at runtime and only changes error accounting; it
 
 Slow-client write deadline failures remain counted in both `err.get.n` and `err.get.slow.client.n`, regardless of this flag. See [Minimum transfer rate](/docs/configuration.md#minimum-transfer-rate).
 Backend read failures and local I/O failures remain errors; this flag only controls client-disconnect accounting.
+
+### First-Cold-Range
+
+On an opted-in remote bucket, a single explicit range of up to 4 MiB on a cold
+object of at least 16 MiB can be served without storing the object. Native and
+S3 GETs share the same per-target record. For 30 seconds after the last tracked
+request finishes, another cold GET for that object uses the regular fill.
+Reader or buffer pressure can also select the regular fill. Enable this flag
+alongside the bucket's other required feature flags.
+
+When a checksum algorithm is configured, set `checksum.validate_cold_get=false`
+to allow this optimization. A native range GET configured to return a whole-object
+checksum still requires a matching digest. Currently only a validated GCS MD5
+can supply it directly. Otherwise a successful range probe can be followed by
+a full fill. An unsatisfiable explicit range can still return 416 directly.
+
+Each probe step requests a single backend attempt. Throttling or a changed
+revision can lead to regular filling. Other probe errors may reach the client,
+whose next GET within the window can fill the object. Query-signed S3 requests
+use the same admission rules. Buckets using S3-Presigned-Request retain their
+regular read path.

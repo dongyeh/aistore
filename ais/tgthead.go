@@ -93,7 +93,7 @@ func (t *target) objHeadV2(r *http.Request, whdr http.Header, dpq *dpq, bck *met
 		}
 
 		if exists && latest {
-			if e := lom.ObjAttrs().CheckEq(oa); e != nil {
+			if e := lom.CheckRemoteHeadEq(oa); e != nil {
 				return http.StatusConflict, cmn.NewErrRemoteMetadataMismatch(e)
 			}
 			if lom.Bck().IsCloud() {
@@ -101,6 +101,9 @@ func (t *target) objHeadV2(r *http.Request, whdr http.Header, dpq *dpq, bck *met
 			}
 			oah = lom.ObjAttrs()
 		} else {
+			if err := checkNativeHeadSize(bck, oa); err != nil {
+				return http.StatusBadGateway, err
+			}
 			oa.Atime = 0
 			oah = oa
 		}
@@ -123,6 +126,16 @@ func (t *target) objHeadV2(r *http.Request, whdr http.Header, dpq *dpq, bck *met
 	return 0, nil
 }
 
+// Native HEAD must serialize a size, including zero. S3 can omit an unknown length.
+func checkNativeHeadSize(bck *meta.Bck, attrs *cmn.ObjAttrs) error {
+	if attrs.Size < 0 {
+		if remote := bck.RemoteBck(); remote != nil && (remote.Provider == apc.AWS || remote.Provider == apc.Azure) {
+			return fmt.Errorf("%s object HEAD returned no valid Content-Length", remote.Provider)
+		}
+	}
+	return nil
+}
+
 // remote-owned metadata (cmn.ObjAttrs.SyncRemote) - remote wins
 // - best-effort: skip when the object is busy or changed/deleted
 // - ignore errors (verbose log only)
@@ -141,7 +154,7 @@ func _syncHEAD(lom *core.LOM, oa *cmn.ObjAttrs) {
 	if err := lom.Load(false /*cache it*/, true /*locked*/); err != nil {
 		return
 	}
-	if noa := lom.ObjAttrs(); noa.CheckEq(oa) != nil || !noa.SyncRemote(oa) {
+	if lom.CheckRemoteHeadEq(oa) != nil || !lom.ObjAttrs().SyncRemote(oa) {
 		return
 	}
 

@@ -158,6 +158,19 @@ func GetDefaultROC(lom *LOM, latestVer, sync bool, _ *ETLArgs) ReadResp {
 	return lom.GetROC(latestVer, sync)
 }
 
+// CheckRemoteHeadEq compares resident metadata with a backend HEAD response.
+func (lom *LOM) CheckRemoteHeadEq(remote *cmn.ObjAttrs) error {
+	if remote.Size == cos.ContentLengthUnknown {
+		if b := lom.Bck().RemoteBck(); b != nil && (b.Provider == apc.AWS || b.Provider == apc.Azure) {
+			// CheckEq skips size when the local size is zero. All identity checks still apply.
+			local := *lom.ObjAttrs()
+			local.Size = 0
+			return local.CheckEq(remote)
+		}
+	}
+	return lom.CheckEq(remote)
+}
+
 // NOTE:
 // - [PRECONDITION]: `versioning.validate_warm_get` || QparamLatestVer
 // - [Sync] when Sync option is used (via bucket config and/or `sync` argument) caller MUST take wlock or rlock
@@ -174,7 +187,7 @@ func (lom *LOM) CheckRemoteMD(locked, sync bool, origReq *http.Request) (res CRM
 
 	oa, ecode, err := T.HeadCold(context.Background(), lom, origReq)
 	if err == nil {
-		e := lom.CheckEq(oa)
+		e := lom.CheckRemoteHeadEq(oa)
 		if !lom.IsFeatureSet(feat.DisableColdGET) || e == nil {
 			debug.Assert(ecode == 0, ecode)
 			return CRMD{ObjAttrs: oa, Eq: e == nil, ErrCode: ecode}

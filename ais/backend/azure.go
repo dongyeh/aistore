@@ -44,6 +44,7 @@ import (
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
 	"github.com/NVIDIA/aistore/cmn/debug"
+	"github.com/NVIDIA/aistore/cmn/feat"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
@@ -390,7 +391,7 @@ func (azbp *azbp) HeadObj(ctx context.Context, lom *core.LOM, _ *http.Request) (
 	oa := &cmn.ObjAttrs{}
 	oa.CustomMD = make(cos.StrKVs, 6)
 	oa.SetCustomKey(cmn.SourceObjMD, apc.Azure)
-	oa.Size = *resp.ContentLength
+	oa.Size = responseLength(resp.ContentLength)
 
 	etag, _ := h.EncodeETag(string(*resp.ETag))
 	oa.SetCustomKey(cmn.ETag, etag)
@@ -460,6 +461,11 @@ func (azbp *azbp) GetObjReader(ctx context.Context, lom *core.LOM, offset, lengt
 	var opts blob.DownloadStreamOptions
 	opts.Range.Count = length
 	opts.Range.Offset = offset
+	var raw *http.Response
+	first := length > 0 && core.IsFirstColdRange(ctx)
+	if first {
+		ctx = policy.WithCaptureResponse(ctx, &raw)
+	}
 	if length > 0 {
 		// (ETag only: version not recorded by cold GET)
 		if p := core.RangePin(pin); p != nil && p.ETag != "" {
@@ -474,7 +480,11 @@ func (azbp *azbp) GetObjReader(ctx context.Context, lom *core.LOM, offset, lengt
 		res.ErrCode, res.Err = azureErrorToAISError(err, cloudBck, lom.ObjName)
 		switch res.ErrCode {
 		case http.StatusRequestedRangeNotSatisfiable:
-			res.Err = cos.NewErrRangeNotSatisfiable(res.Err, nil, 0)
+			var size int64
+			if first {
+				size = unsatisfiedSize(raw)
+			}
+			res.Err = cos.NewErrRangeNotSatisfiable(res.Err, nil, size)
 		case http.StatusPreconditionFailed:
 			res.Err = cos.NewErrPreconditionFailed(res.Err)
 		}
@@ -483,7 +493,37 @@ func (azbp *azbp) GetObjReader(ctx context.Context, lom *core.LOM, offset, lengt
 
 	debug.AssertFunc(func() bool { return resp.IsCurrentVersion == nil || *resp.IsCurrentVersion },
 		"expecting current/latest/the-only ver")
-	res.Size = *resp.ContentLength
+	res.Size = responseLength(resp.ContentLength)
+	if first {
+		var status int
+		if raw != nil {
+			status = raw.StatusCode
+		}
+		res.Range = httpRangeInfo(status, strValue(resp.ContentRange), res.Size, offset, length)
+		if res.Range != nil && res.Range.Err == nil {
+			var etag string
+			if resp.ETag != nil {
+				etag = rangeETag(string(*resp.ETag), false)
+			}
+			switch {
+			case etag == "" || respProps.ETag == nil:
+				res.Range = nil
+			case *resp.ETag != *respProps.ETag:
+				res.Range.Err = cos.NewErrPreconditionFailed(errors.New("azure: ETag changed between Properties and GET"))
+			case respProps.ContentLength != nil && *respProps.ContentLength != res.Range.Attrs.Size:
+				res.Range.Err = errors.New("azure: object size differs between Properties and GET")
+			default:
+				setRangeAttrs(&res, apc.Azure, strValue(resp.ContentType), "", etag)
+				res.Range.Attrs.SetVersion(etag)
+				if md5, ok := h.EncodeCksum(respProps.ContentMD5); ok {
+					res.Range.Attrs.SetCustomKey(cmn.MD5ObjMD, md5)
+				}
+				if v := resp.LastModified; v != nil {
+					res.Range.Attrs.SetCustomKey(cos.HdrLastModified, fmtHdrTime(v.UTC()))
+				}
+			}
+		}
+	}
 
 	if length == 0 {
 		// custom metadata
@@ -495,6 +535,13 @@ func (azbp *azbp) GetObjReader(ctx context.Context, lom *core.LOM, offset, lengt
 		lom.SetCustomKey(cmn.ETag, etag)
 
 		lom.SetVersion(etag) // TODO #200224
+		if props := lom.Bprops(); props != nil && props.Features.IsSet(feat.FirstColdRange) {
+			if v := resp.LastModified; v != nil {
+				lom.SetCustomKey(cos.HdrLastModified, fmtHdrTime(v.UTC()))
+			} else {
+				lom.DelCustomKey(cos.HdrLastModified)
+			}
+		}
 
 		if md5, _ := h.EncodeCksum(respProps.ContentMD5); md5 != "" {
 			lom.SetCustomKey(cmn.MD5ObjMD, md5)

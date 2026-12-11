@@ -39,6 +39,7 @@ import (
 	"github.com/NVIDIA/aistore/ext/etl"
 	"github.com/NVIDIA/aistore/fs"
 	"github.com/NVIDIA/aistore/fs/health"
+	"github.com/NVIDIA/aistore/hk"
 	"github.com/NVIDIA/aistore/memsys"
 	"github.com/NVIDIA/aistore/mirror"
 	"github.com/NVIDIA/aistore/nl"
@@ -82,6 +83,8 @@ type (
 			prevBMD atomic.Bool // loaded previous BMD, until a newer version is applied
 			newVol  bool        // persist fspaths once joined
 		}
+
+		firstRanges firstRangeState
 	}
 )
 
@@ -513,6 +516,7 @@ func (t *target) Run() error {
 	}
 
 	t.txns.init(t)
+	hk.Reg("first-cold-range"+hk.NameSuffix, t.firstRanges.housekeep, firstRangeWindow)
 
 	t.reb = reb.New(config)
 	t.res = res.New()
@@ -1037,7 +1041,7 @@ func (t *target) getObject(w http.ResponseWriter, r *http.Request, dpq *dpq, bck
 
 		// handle right here, return nil
 		if err != cmn.ErrGetTxBenign && !isErrGetTxSevere(err) {
-			goi.lom.UncacheDel()
+			goi.uncacheOnReadError()
 
 			// remote backend stopped sending (see ais/backend/rdl.go); includes mid-body cold GET
 			if cmn.IsErrRemoteGetTimeout(err) {
@@ -1567,10 +1571,13 @@ func (t *target) objHead(r *http.Request, whdr http.Header, dpq *dpq, bck *meta.
 		switch {
 		case exists && latest:
 			// verify local matches remote (compare with lom.CheckRemoteMD)
-			if e := op.ObjAttrs.CheckEq(oa); e != nil {
+			if e := lom.CheckRemoteHeadEq(oa); e != nil {
 				return http.StatusConflict, cmn.NewErrRemoteMetadataMismatch(e)
 			}
 		case !exists:
+			if err := checkNativeHeadSize(bck, oa); err != nil {
+				return http.StatusBadGateway, err
+			}
 			// NOTE: Present stays false after cold HEAD (not cached locally)
 			op.ObjAttrs = *oa // use remote attrs
 			op.ObjAttrs.Atime = 0

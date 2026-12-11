@@ -329,6 +329,7 @@ func (t *target) etlObjHandler(w http.ResponseWriter, r *http.Request) {
 // conflicts with ETL name in `/v1/etl/<etl-name>/...`
 func (t *target) getObjectETL(w http.ResponseWriter, r *http.Request, dpq *dpq, bck *meta.Bck, objName string) {
 	lom := core.AllocLOM(objName)
+	dpq.isETLSource = true
 	lom, ecode, err := t.getObject(w, r, dpq, bck, lom)
 	core.FreeLOM(lom)
 	if err != nil {

@@ -501,6 +501,9 @@ func NewErrRangeNotSatisfiable(err error, ranges []string, size int64) *ErrRange
 	return &ErrRangeNotSatisfiable{err, ranges, size}
 }
 
+// Size returns the size recorded when the range error was constructed.
+func (e *ErrRangeNotSatisfiable) Size() int64 { return e.size }
+
 func (e *ErrRangeNotSatisfiable) Error() string {
 	if e.err != nil {
 		return e.err.Error()

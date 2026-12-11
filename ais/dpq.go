@@ -85,7 +85,8 @@ type (
 		system        bool // QparamSystem (allow system buckets)
 
 		// Special use (internal context)
-		isS3 bool // frontend S3 API
+		isS3        bool // frontend S3 API
+		isETLSource bool // object GET by an ETL container
 
 		// GetBatch apc.ColocLevel
 		coloc uint8

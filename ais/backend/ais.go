@@ -625,6 +625,11 @@ func (m *AISbp) GetObjReader(ctx context.Context, lom *core.LOM, offset, length 
 
 	res.R, oah, res.Err = api.GetObjectReaderWithAttrs(remAis.bpL, remoteBck, lom.ObjName, args)
 	res.Size = oah.Size()
+	if length > 0 && core.IsFirstColdRange(ctx) && oah.RespStatus() == http.StatusRequestedRangeNotSatisfiable {
+		res.ErrCode = oah.RespStatus()
+		res.Err = cos.NewErrRangeNotSatisfiable(res.Err, nil, parseUnsatisfiedSize(oah.RespHeader()))
+		return res
+	}
 	res.ErrCode, res.Err = m.extractErrCode(res.Err, remAis.uuid)
 	if res.Err == nil && length == 0 {
 		// take metadata from this GET, without a separate HEAD
@@ -645,6 +650,16 @@ func (m *AISbp) GetObjReader(ctx context.Context, lom *core.LOM, offset, length 
 		if res.ErrCode, res.Err = m.checkPin(p, oah.RespHeader()); res.Err != nil {
 			cmn.CloseRemote(res.R, lom, 4, cos.ModBackend) // do not consume a different revision's body
 			res.R, res.Size = nil, 0
+		}
+	}
+	if res.Err == nil && length > 0 && core.IsFirstColdRange(ctx) {
+		hdr := oah.RespHeader()
+		info := httpRangeInfo(oah.RespStatus(), hdr.Get(cos.HdrContentRange), res.Size, offset, length)
+		res.Range = info
+		if info != nil && info.Err == nil {
+			total := info.Attrs.Size
+			_, info.Err = info.Attrs.FromHeader(hdr)
+			info.Attrs.Size = total
 		}
 	}
 	return res
