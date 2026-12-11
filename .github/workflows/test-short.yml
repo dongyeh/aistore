@@ -14,9 +14,9 @@ jobs:
       matrix:
         include:
           - name: PR2
-            sha: 649efb75fcd73a1af63b22abe78af21e5cb1efc8
+            sha: 4573f78d7cce1e6f672020b4e0850a2a7f99b297
           - name: PR3
-            sha: b9d7f19b11038ecec8fa9eef1585283f550539d9
+            sha: 31717bfaff3377c7694bba56d53f7a2f63373203
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v7
@@ -41,11 +41,19 @@ jobs:
           CANDIDATE: ${{ matrix.name }}
         run: |
           set -eo pipefail
-          go test -count=1 -json -race -tags='debug etl aws gcp azure oci' ./ais ./ais/backend ./api -run '^Test(First|BackendRangeMetadata|GCPSuffixMetadataError|HeadObjectV2CancelDuringBackoff)' | tee "$RUNNER_TEMP/tests.jsonl"
+          go test -count=1 -json -race -tags='debug etl aws gcp azure oci' ./ais ./ais/backend ./api -run '^Test(NativeHeadSize(ByProvider)?$|First|BackendRangeMetadata|GCPSuffixMetadataError|HeadObjectV2CancelDuringBackoff)' | tee "$RUNNER_TEMP/tests.jsonl"
           python3 - <<'PY'
           import json, os, pathlib
           package = 'github.com/NVIDIA/aistore/'
           want = {
+            ('ais','TestNativeHeadSize'),
+            ('ais','TestNativeHeadSizeByProvider'),
+            ('ais','TestNativeHeadSize/cold/v1'),
+            ('ais','TestNativeHeadSize/cold/v2'),
+            ('ais','TestNativeHeadSize/resident-empty/v1'),
+            ('ais','TestNativeHeadSize/resident-empty/v2'),
+            ('ais','TestNativeHeadSize/resident-nonempty/v1'),
+            ('ais','TestNativeHeadSize/resident-nonempty/v2'),
             ('ais','TestFirstColdRangeETLSource'),
             ('ais','TestFirstRangeWriteErrorPreservesFill'),
             ('ais/backend','TestBackendRangeMetadata/gcp/overlong'),
