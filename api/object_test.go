@@ -7,10 +7,14 @@ package api_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -77,5 +81,64 @@ func TestGetObjectReaderContextCancellation(t *testing.T) {
 	case <-h.canceled:
 	case <-time.After(5 * time.Second):
 		t.Fatal("GET request context was not canceled")
+	}
+}
+
+func TestHeadObjectV2Size(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if length := r.URL.Path[strings.LastIndexByte(r.URL.Path, '/')+1:]; length != "missing" {
+			w.Header().Set("Content-Length", length)
+		}
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+	}))
+	defer srv.Close()
+
+	bp := api.BaseParams{Client: srv.Client(), URL: srv.URL}
+	bck := cmn.Bck{Name: "bucket", Provider: apc.AIS}
+	for _, length := range []string{"missing", "0", "17"} {
+		op, err := api.HeadObjectV2(bp, bck, length, apc.GetPropsSize, api.HeadArgs{})
+		tassert.CheckFatal(t, err)
+		want, _ := strconv.ParseInt(length, 10, 64)
+		tassert.Fatalf(t, op.Size == want, "Content-Length %q: got %d, want %d", length, op.Size, want)
+	}
+}
+
+type resetOnceTransport struct{ calls int }
+
+func (rt *resetOnceTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	rt.calls++
+	if rt.calls == 1 {
+		return nil, syscall.ECONNRESET
+	}
+	return &http.Response{StatusCode: http.StatusPartialContent, Body: io.NopCloser(strings.NewReader("a")), ContentLength: 1}, nil
+}
+
+func TestFirstColdRangeSoftRetry(t *testing.T) {
+	ctx := t.Context()
+	for _, tc := range []struct {
+		name  string
+		ctx   context.Context
+		calls int
+	}{
+		{"ordinary", ctx, 2},
+		{"no-retry-only", cmn.WithNoRetry(ctx), 2},
+		{"first-cold-range", cmn.WithFirstColdRange(ctx), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := &resetOnceTransport{}
+			bp := api.BaseParams{Client: &http.Client{Transport: rt}, URL: "http://example.invalid"}
+			bck := cmn.Bck{Name: "bucket", Provider: apc.AIS}
+			r, _, err := api.GetObjectReaderWithAttrs(bp, bck, "object", &api.GetArgs{Context: tc.ctx, Header: http.Header{"Range": {"bytes=0-0"}}})
+			if r != nil {
+				r.Close()
+			}
+			tassert.Fatalf(t, rt.calls == tc.calls, "got %d attempts, want %d", rt.calls, tc.calls)
+			if tc.calls == 1 {
+				tassert.Fatalf(t, errors.Is(err, syscall.ECONNRESET), "expected connection reset, got %v", err)
+			} else {
+				tassert.CheckFatal(t, err)
+			}
+		})
 	}
 }

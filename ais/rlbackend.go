@@ -132,6 +132,10 @@ func (bp *rlbackend) GetObjReader(ctx context.Context, lom *core.LOM, offset, le
 
 	arl := bp.acquire(lom.Bck(), http.MethodGet)
 	res = bp.Backend.GetObjReader(ctx, lom, offset, length, pin...)
+	if arl != nil && isFirstRangeThrottle(ctx, res.ErrCode, res.Err) {
+		arl.Activate()
+		return res
+	}
 	if res.Err == nil || arl == nil || !cmn.IsErrTooManyRequests(res.Err) {
 		return res
 	}

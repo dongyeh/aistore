@@ -183,6 +183,9 @@ func (reqParams *ReqParams) doStream() (wresp *wrappedResp, body io.ReadCloser, 
 	}
 	if err = reqParams.checkResp(resp); err != nil {
 		resp.Body.Close()
+		if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && cmn.IsFirstColdRange(reqParams.ctx) {
+			return &wrappedResp{Response: resp}, nil, err
+		}
 		return nil, nil, err
 	}
 	return &wrappedResp{Response: resp}, resp.Body, nil
@@ -236,6 +239,9 @@ func (reqParams *ReqParams) do() (resp *http.Response, err error) {
 			IsClient:  true,
 		}
 	)
+	if req.Method == http.MethodGet && cmn.IsFirstColdRange(ctx) {
+		args.SoftErr = 0
+	}
 	_, err = args.Do()
 	resp = rr.resp
 

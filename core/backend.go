@@ -18,8 +18,16 @@ import (
 )
 
 type (
+	// RangeReadInfo describes the returned representation. Validation errors are
+	// independent of the legacy reader, whose caller still owns and closes it.
+	RangeReadInfo struct {
+		Attrs cmn.ObjAttrs // Size is the entire object size, not the body length
+		Err   error
+	}
+
 	GetReaderResult struct {
-		R        io.ReadCloser // see cmn.CloseRemote and usage
+		Range    *RangeReadInfo // nil if the backend cannot establish range metadata
+		R        io.ReadCloser  // see cmn.CloseRemote and usage
 		Err      error
 		ExpCksum *cos.Cksum
 		Pin      ObjPin // full GET: response revision matching the returned metadata; zero when unavailable
@@ -74,6 +82,15 @@ type (
 		AbortMpt(ctx context.Context, lom *LOM, r *http.Request, uploadID string) (ecode int, err error)
 	}
 )
+
+// WithFirstColdRange requests validated range metadata and a single backend attempt.
+func WithFirstColdRange(ctx context.Context) context.Context {
+	return cmn.WithFirstColdRange(ctx)
+}
+
+func IsFirstColdRange(ctx context.Context) bool {
+	return cmn.IsFirstColdRange(ctx)
+}
 
 // build pin from remote object attributes; return nil if there's nothing to pin against
 // - version: provider-specific custom key; remote AIS: oa.Ver

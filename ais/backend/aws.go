@@ -41,6 +41,7 @@ import (
 	"github.com/NVIDIA/aistore/tracing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awsmw "github.com/aws/aws-sdk-go-v2/aws/middleware"
 	"github.com/aws/aws-sdk-go-v2/aws/ratelimit"
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
@@ -49,6 +50,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 type (
@@ -444,7 +446,7 @@ func (*s3bp) HeadObj(ctx context.Context, lom *core.LOM, oreq *http.Request) (oa
 	oa = &cmn.ObjAttrs{}
 	oa.CustomMD = make(cos.StrKVs, 6)
 	oa.SetCustomKey(cmn.SourceObjMD, apc.AWS)
-	oa.Size = *headOutput.ContentLength
+	oa.Size = responseLength(headOutput.ContentLength)
 	if v, ok := h.EncodeVersion(headOutput.VersionId); ok {
 		oa.SetCustomKey(cmn.VersionObjMD, v)
 		oa.SetVersion(v)
@@ -558,7 +560,14 @@ func (s3bp *s3bp) GetObjReader(ctx context.Context, lom *core.LOM, offset, lengt
 			res.ErrCode, res.Err = awsErrorToAISError(err, cloudBck, lom.ObjName, sessConf.detail())
 			switch res.ErrCode {
 			case http.StatusRequestedRangeNotSatisfiable:
-				res.Err = cos.NewErrRangeNotSatisfiable(res.Err, nil, 0)
+				var size int64
+				if core.IsFirstColdRange(ctx) {
+					size = cos.ContentLengthUnknown
+					if re, ok := errors.AsType[*smithyhttp.ResponseError](err); ok && re.Response != nil {
+						size = unsatisfiedSize(re.Response.Response)
+					}
+				}
+				res.Err = cos.NewErrRangeNotSatisfiable(res.Err, nil, size)
 			case http.StatusPreconditionFailed:
 				res.Err = cos.NewErrPreconditionFailed(res.Err)
 			}
@@ -587,7 +596,26 @@ func (s3bp *s3bp) GetObjReader(ctx context.Context, lom *core.LOM, offset, lengt
 	}
 
 	res.R = obj.Body
-	res.Size = *obj.ContentLength
+	res.Size = responseLength(obj.ContentLength)
+	if length > 0 && core.IsFirstColdRange(ctx) {
+		raw, _ := awsmw.GetRawResponse(obj.ResultMetadata).(*smithyhttp.Response)
+		var status int
+		if raw != nil && raw.Response != nil {
+			status = raw.StatusCode
+		}
+		res.Range = httpRangeInfo(status, aws.ToString(obj.ContentRange), res.Size, offset, length)
+		if res.Range != nil && res.Range.Err == nil {
+			etag := rangeETag(aws.ToString(obj.ETag), false)
+			version, _ := cmn.BackendHelpers.Amazon.EncodeVersion(obj.VersionId)
+			setRangeAttrs(&res, apc.AWS, aws.ToString(obj.ContentType), version, etag)
+			for k, v := range cmn.BackendHelpers.Amazon.EncodeMetadata(obj.Metadata) {
+				res.Range.Attrs.SetCustomKey(k, v)
+			}
+			if v := obj.LastModified; v != nil {
+				res.Range.Attrs.SetCustomKey(cos.HdrLastModified, fmtHdrTime(v.UTC()))
+			}
+		}
+	}
 	return res
 }
 

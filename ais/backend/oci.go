@@ -36,6 +36,7 @@ import (
 	"github.com/NVIDIA/aistore/api/env"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
+	"github.com/NVIDIA/aistore/cmn/feat"
 	"github.com/NVIDIA/aistore/cmn/nlog"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
@@ -985,7 +986,12 @@ func (bp *ocibp) GetObjReader(ctx context.Context, lom *core.LOM, offset, length
 	}
 	resp, err := client.GetObject(ctx, req)
 	if err != nil {
-		res.ErrCode, res.Err = ociErrorToAISError("GetObject", cloudBck.Name, lom.ObjName, rangeHeader, err, resp)
+		if !attemptingMPD && core.IsFirstColdRange(ctx) && resp.RawResponse != nil && resp.RawResponse.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+			res.ErrCode = http.StatusRequestedRangeNotSatisfiable
+			res.Err = cos.NewErrRangeNotSatisfiable(err, []string{rangeHeader}, unsatisfiedSize(resp.RawResponse))
+		} else {
+			res.ErrCode, res.Err = ociErrorToAISError("GetObject", cloudBck.Name, lom.ObjName, rangeHeader, err, resp)
+		}
 		return res
 	}
 
@@ -997,6 +1003,13 @@ func (bp *ocibp) GetObjReader(ctx context.Context, lom *core.LOM, offset, length
 		}
 		if v, ok := h.EncodeCksum(resp.ContentMd5); ok {
 			lom.SetCustomKey(cmn.MD5ObjMD, v)
+		}
+		if props := lom.Bprops(); props != nil && props.Features.IsSet(feat.FirstColdRange) {
+			if v := resp.LastModified; v != nil {
+				lom.SetCustomKey(cos.HdrLastModified, fmtHdrTime(v.Time.UTC()))
+			} else {
+				lom.DelCustomKey(cos.HdrLastModified)
+			}
 		}
 		expCksum := ociSetMetadata(lom.ObjAttrs(), resp.OpcMeta, resp.ContentType)
 
@@ -1010,7 +1023,18 @@ func (bp *ocibp) GetObjReader(ctx context.Context, lom *core.LOM, offset, length
 	}
 
 	res.R = resp.Content
-	res.Size = *resp.ContentLength
+	res.Size = responseLength(resp.ContentLength)
+	if !core.IsFirstColdRange(ctx) {
+		return res
+	}
+	res.Range = httpRangeInfo(resp.RawResponse.StatusCode, strValue(resp.ContentRange), res.Size, offset, length)
+	if res.Range != nil && res.Range.Err == nil {
+		setRangeAttrs(&res, apc.OCI, "", "", rangeETag(strValue(resp.ETag), true))
+		ociSetMetadata(&res.Range.Attrs, resp.OpcMeta, resp.ContentType)
+		if v := resp.LastModified; v != nil {
+			res.Range.Attrs.SetCustomKey(cos.HdrLastModified, fmtHdrTime(v.Time.UTC()))
+		}
+	}
 	return res
 }
 

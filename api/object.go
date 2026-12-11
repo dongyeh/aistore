@@ -79,6 +79,7 @@ type (
 	// `HeadObjectV2()` returns `cmn.ObjectPropsV2`.
 	ObjAttrs struct {
 		wrespHeader http.Header
+		status      int
 		n           int64
 	}
 )
@@ -212,6 +213,9 @@ func (oah *ObjAttrs) Attrs() (out cmn.ObjAttrs) {
 	return out
 }
 
+// RespStatus returns the HTTP status of the object response.
+func (oah *ObjAttrs) RespStatus() int { return oah.status }
+
 // e.g. usage: range read response
 func (oah *ObjAttrs) RespHeader() http.Header {
 	return oah.wrespHeader
@@ -254,7 +258,7 @@ func GetObject(bp BaseParams, bck cmn.Bck, objName string, args *GetArgs) (oah O
 	FreeRp(reqParams)
 	qfree(qall)
 	if err == nil {
-		oah.wrespHeader, oah.n = wresp.Header, wresp.n
+		oah.wrespHeader, oah.status, oah.n = wresp.Header, wresp.StatusCode, wresp.n
 	}
 	return oah, err
 }
@@ -304,7 +308,7 @@ func GetObjectWithValidation(bp BaseParams, bck cmn.Bck, objName string, args *G
 	resp.Body.Close()
 	FreeRp(reqParams)
 	if err == nil {
-		oah.wrespHeader, oah.n = wresp.Header, wresp.n
+		oah.wrespHeader, oah.status, oah.n = wresp.Header, wresp.StatusCode, wresp.n
 	} else if errors.Is(err, errNilCksum) {
 		err = fmt.Errorf("%s is not checksummed, cannot validate", bck.Cname(objName))
 	}
@@ -341,8 +345,10 @@ func GetObjectReaderWithAttrs(bp BaseParams, bck cmn.Bck, objName string, args *
 	}
 	var wresp *wrappedResp
 	wresp, r, err = reqParams.doStream()
-	if err == nil {
-		oah.wrespHeader, oah.n = wresp.Header, wresp.ContentLength
+	if err != nil && wresp != nil {
+		oah.wrespHeader, oah.status = wresp.Header, wresp.StatusCode // 416 metadata; the error body is closed
+	} else if err == nil {
+		oah.wrespHeader, oah.status, oah.n = wresp.Header, wresp.StatusCode, wresp.ContentLength
 	}
 	FreeRp(reqParams)
 	return r, oah, err
@@ -429,7 +435,7 @@ func PutObject(args *PutArgs) (oah ObjAttrs, err error) {
 	cmn.FreeHra(reqArgs)
 	qfree(q)
 	if err == nil {
-		oah.wrespHeader = resp.Header
+		oah.wrespHeader, oah.status = resp.Header, resp.StatusCode
 	}
 	return
 }

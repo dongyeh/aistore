@@ -62,6 +62,7 @@ const (
 	DisableGetDeadline        // GET(object): disable client write and backend read deadlines (minimum transfer rate, see timeout.send_file_time)
 
 	CountClientDisconnectStats // count GET(object) client disconnects (client gone mid-response) as errors (default: don't)
+	FirstColdRange             // experimental first cold range read policy
 )
 
 var Cluster = [...]string{
@@ -97,6 +98,7 @@ var Cluster = [...]string{
 	"S3-TensorFlow-Query",
 	"Disable-GET-Deadline",
 	"Count-Client-Disconnect-Stats",
+	"First-Cold-Range",
 
 	// apc.ResetToken ("none") ===========
 }
@@ -112,6 +114,7 @@ var Bucket = [...]string{
 	"Resume-Interrupted-MPU",
 	"Count-Object-NotFound-Stats",
 	"Count-Client-Disconnect-Stats",
+	"First-Cold-Range",
 
 	// apc.ResetToken ("none") ===========
 }

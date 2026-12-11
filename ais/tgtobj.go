@@ -102,6 +102,7 @@ type (
 		retry      bool       // once
 		cold       bool       // true if executed backend.Get
 		latestVer  bool       // QparamLatestVer || 'versioning.*_warm_get'
+		remoteOnly bool       // a terminal probe or buffered response has no local metadata to invalidate
 		isIOErr    bool       // to count GET error as a "IO error"; see `Trunner._softErrs()`
 		rget       bool       // when reading remote source via backend.GetObjReader, scenarios including: cold-GET, copy, transform, blob
 		txerr      txerrType  // client-side transmit error, if any (see target.getObject)
@@ -756,14 +757,16 @@ func (goi *getOI) get() (ecode int, err error) {
 		cs          fs.CapStatus
 		doubleCheck bool
 		retried     bool
+		initialMiss bool
 		cold        bool
 	)
 do: // retry uplock or ec-recovery, the latter only once
 	goi.verchanged = false
 
 	err = goi.lom.Load(true /*cache it*/, true /*locked*/)
+	initialMiss = err != nil && cos.IsNotExist(err)
 	if err != nil {
-		cold = cos.IsNotExist(err)
+		cold = initialMiss
 		if !cold {
 			goi.isIOErr = true
 			return http.StatusInternalServerError, err
@@ -859,6 +862,20 @@ do: // retry uplock or ec-recovery, the latter only once
 			goto do // repeat
 		}
 
+		if initialMiss && !goi.dpq.isETLSource && goi.lom.IsFeatureSet(feat.FirstColdRange) {
+			key := firstRangeKey{bid: goi.lom.Bprops().BID, name: goi.lom.Uname()}
+			length, offset, tracked, first := goi.admitFirstRange(bp, key)
+			if first {
+				done, code, er := goi.tryFirstRange(bp, offset, length)
+				if done {
+					goi.t.firstRanges.finish(key, mono.NanoTime())
+					return code, er
+				}
+			}
+			if tracked {
+				defer func() { goi.t.firstRanges.finish(key, mono.NanoTime()) }()
+			}
+		}
 		if ecode, err = goi.coldGet(bp, config); err != nil || goi.unlocked {
 			return ecode, err
 		}
@@ -1670,6 +1687,12 @@ func (goi *getOI) canSendfile(lmfh cos.LomReader, size int64) bool {
 	return goi.ktls != nil && goi.ktls.tryArm(size)
 }
 
+func (goi *getOI) uncacheOnReadError() {
+	if !goi.remoteOnly {
+		goi.lom.UncacheDel()
+	}
+}
+
 func (goi *getOI) _txerr(err error, fqn string, written, size int64, committed bool) error {
 	const act = "(transmit)"
 	lom := goi.lom
@@ -1684,7 +1707,7 @@ func (goi *getOI) _txerr(err error, fqn string, written, size int64, committed b
 		}
 		// [corruption?]
 		goi.isIOErr = true
-		lom.UncacheDel()
+		goi.uncacheOnReadError()
 		errTx := &errGetTxSevere{
 			msg: fmt.Sprintf("%s %s: invalid size %d != %d", act, cname, written, size),
 		}
@@ -1709,13 +1732,13 @@ func (goi *getOI) _txerr(err error, fqn string, written, size int64, committed b
 		}
 		return cmn.ErrGetTxBenign // interrupted response transmission
 	case cmn.IsErrObjNought(err):
-		lom.UncacheDel()
+		goi.uncacheOnReadError()
 		if cmn.Rom.V(4, cos.ModAIS) {
 			nlog.WarningDepth(1, act, cname, "err:", err)
 		}
 	default: // notwithstanding
 		goi.t.FSHC(err, lom.Mountpath(), fqn)
-		lom.UncacheDel()
+		goi.uncacheOnReadError()
 		nlog.ErrorDepth(1, act, cname, "err:", err)
 	}
 

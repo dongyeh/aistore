@@ -77,13 +77,7 @@ func (goi *getOI) coldRangePut(bp core.Backend, first *core.GetReaderResult, sto
 	if core.RR.BackingOff(goi.lom.Bprops()) {
 		return false, 0, nil
 	}
-	var adv load.Advice
-	flags := uint64(load.FlMem | load.FlCla | load.FlSch)
-	if !cmn.Rom.TestingEnv() { // emulated mountpaths may have no disk-utilization sample
-		flags |= load.FlDsk
-	}
-	adv.Init(flags, &load.Extra{Cfg: cmn.GCO.Get().Disk, RW: true})
-	if adv.Load >= load.High {
+	if coldRangeBusy() {
 		return false, 0, nil
 	}
 	// the caller reads chunk zero; others are extra, subject to the per-target cap (see core.RR)
@@ -209,4 +203,14 @@ func (w *coldRangeWorker) run(first *core.GetReaderResult) {
 func (w *coldRangeWorker) writeChunk(off int64, reader io.Reader, size int64, buf []byte) error {
 	_, err := w.cw.WriteChunk(int(off/w.r.chunkSize)+1, reader, size, buf)
 	return err
+}
+
+func coldRangeBusy() bool {
+	var adv load.Advice
+	flags := uint64(load.FlMem | load.FlCla | load.FlSch)
+	if !cmn.Rom.TestingEnv() { // emulated mountpaths may have no disk-utilization sample
+		flags |= load.FlDsk
+	}
+	adv.Init(flags, &load.Extra{Cfg: cmn.GCO.Get().Disk, RW: true})
+	return adv.Load >= load.High
 }

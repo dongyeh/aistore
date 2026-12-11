@@ -404,3 +404,14 @@ func IsNoRetry(ctx context.Context) bool {
 	v, _ := ctx.Value(ctxNoRetry{}).(bool)
 	return v
 }
+
+type firstColdRangeKey struct{}
+
+// WithFirstColdRange requests validated range metadata and a single backend attempt.
+func WithFirstColdRange(ctx context.Context) context.Context {
+	return context.WithValue(WithNoRetry(ctx), firstColdRangeKey{}, true)
+}
+
+func IsFirstColdRange(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(firstColdRangeKey{}) != nil
+}

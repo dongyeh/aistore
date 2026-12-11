@@ -58,6 +58,7 @@ var clusterFeatDesc = [...]string{
 	"legacy TensorFlow: reinterpret '?' inside a decoded S3 object path as the start of query parameters",
 	"GET(object): disable client write and backend read deadlines (minimum transfer rate, see timeout.send_file_time)",
 	"count GET(object) client disconnects (client gone mid-response) as errors (default: don't)",
+	"serve eligible first cold range reads without filling the object",
 
 	// apc.ResetToken ("none") ===========
 }
@@ -95,6 +96,7 @@ var featTags = map[string]string{
 	"S3-TensorFlow-Query":                  "s3,compat,integrity-",
 	"Disable-GET-Deadline":                 "ops,security-",
 	"Count-Client-Disconnect-Stats":        "telemetry,ops",
+	"First-Cold-Range":                     "perf",
 }
 
 // common (cluster, bucket) feature-flags (set, show) helper

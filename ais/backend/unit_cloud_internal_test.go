@@ -36,10 +36,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NVIDIA/aistore/api"
 	"github.com/NVIDIA/aistore/api/apc"
 	"github.com/NVIDIA/aistore/api/env"
 	"github.com/NVIDIA/aistore/cmn"
 	"github.com/NVIDIA/aistore/cmn/cos"
+	"github.com/NVIDIA/aistore/cmn/feat"
 	"github.com/NVIDIA/aistore/core"
 	"github.com/NVIDIA/aistore/core/meta"
 	coremock "github.com/NVIDIA/aistore/core/mock"
@@ -1456,8 +1458,6 @@ func TestOCIAutomaticMultipartPartFailure(t *testing.T) {
 const ociMetadataRangeETag = "remote-etag"
 
 func TestOCIRangeReadsPreserveObjectAttributes(t *testing.T) {
-	client, err := ocios.NewObjectStorageClientWithConfigurationProvider(newTestOCIConfigProvider(t, "us-ashburn-1"))
-	tassert.CheckFatal(t, err)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if got := r.Header.Get("If-Match"); got != ociMetadataRangeETag {
 			t.Errorf("If-Match = %q, want %q", got, ociMetadataRangeETag)
@@ -1465,9 +1465,7 @@ func TestOCIRangeReadsPreserveObjectAttributes(t *testing.T) {
 		serveOCIMetadataRange(w, r)
 	}))
 	t.Cleanup(server.Close)
-	client.Host = server.URL
-	bp := &ocibp{namespace: "namespace", defaultRegion: "us-ashburn-1"}
-	bp.clients.Store(bp.defaultRegion, &client)
+	bp := newOCIRangeTestBackend(t, server)
 	lom := &core.LOM{ObjName: "object"}
 	lom.Bck().Name, lom.Bck().Provider = "bucket", apc.OCI
 	lom.ObjAttrs().Size = 20
@@ -1654,5 +1652,373 @@ func TestOCIStartMptMetadata(t *testing.T) {
 	id, _, err := bp.StartMpt(t.Context(), lom, req)
 	if err != nil || id != "upload-1" {
 		t.Fatalf("start: id=%q, err=%v", id, err)
+	}
+}
+
+// Each adapter talks to its real SDK; only the HTTP origin is a fixture.
+func TestBackendRangeMetadata(t *testing.T) {
+	for _, provider := range []string{apc.AWS, apc.Azure, apc.GCP, apc.OCI, apc.AIS} {
+		t.Run(provider, func(t *testing.T) {
+			cases := []string{"ordinary", "exact", "wrong-offset", "ignored", "past-end", "ordinary-416"}
+			switch provider {
+			case apc.AWS:
+				cases = append(cases, "weak-etag", "version-id")
+			case apc.Azure:
+				cases = append(cases, "shrank", "weak-etag", "changed-revision")
+			case apc.GCP:
+				cases = append(cases, "shrank", "decompressed", "chunked", "metadata-changed", "changed-revision", "ignored-zero", "quoted-etag", "weak-etag", "overlong")
+			case apc.AIS:
+				cases = append(cases, "no-revision")
+			}
+			if provider == apc.Azure || provider == apc.OCI {
+				cases = append(cases, "off-source-time", "off-no-source-time")
+			}
+			for _, scenario := range cases {
+				t.Run(scenario, func(t *testing.T) { testBackendRangeMetadata(t, provider, scenario) })
+			}
+		})
+	}
+}
+
+func testBackendRangeMetadata(t *testing.T, provider, scenario string) {
+	t.Helper()
+	const modified = "Mon, 02 Jan 2006 15:04:05 GMT"
+	gcpFill := provider == apc.GCP && (scenario == "chunked" || scenario == "decompressed")
+	offFill := scenario == "off-source-time" || scenario == "off-no-source-time"
+	checkFill := (scenario == "exact" || offFill) && (provider == apc.Azure || provider == apc.OCI)
+	var reads, metadata atomic.Int32
+	offset := int64(2)
+	switch scenario {
+	case "past-end", "shrank":
+		offset = 20
+	case "ordinary-416":
+		offset = 12 // inside the old size (20), past the current EOF (10)
+	case "ignored-zero":
+		offset = 0
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		if provider == apc.GCP && r.Header.Get(cos.HdrRange) == "" {
+			if gcpFill && (r.URL.Query().Get("alt") == "media" || !strings.Contains(r.URL.Path, "/b/bucket/o/")) {
+				reads.Add(1)
+				if scenario == "decompressed" {
+					h.Set("X-Goog-Stored-Content-Encoding", "gzip")
+				}
+				_, _ = io.WriteString(w, "01234567890123456789")
+				return
+			}
+			metadata.Add(1)
+			h.Set(cos.HdrContentType, cos.ContentJSON)
+			attrs := map[string]string{"name": "object", "bucket": "bucket", "size": "20", "generation": "7", "metageneration": "1", "etag": "v1"}
+			switch scenario {
+			case "quoted-etag":
+				attrs["etag"] = `"v1"`
+			case "weak-etag":
+				attrs["etag"] = `W/"v1"`
+			}
+			if scenario == "exact" {
+				attrs["updated"] = "2006-01-02T15:04:05Z"
+				attrs["md5Hash"] = "vkl8IWjjdPQUo1HEk3nAGg=="
+			}
+			_ = json.NewEncoder(w).Encode(attrs)
+			return
+		}
+		if r.Method == http.MethodHead && provider == apc.Azure {
+			metadata.Add(1)
+			h.Set(cos.HdrETag, `"v1"`)
+			h.Set(cos.HdrContentLength, "20")
+			return
+		}
+		reads.Add(1)
+		if scenario == "exact" || scenario == "off-source-time" {
+			if provider == apc.AIS {
+				h.Add(apc.HdrObjCustomMD, cos.HdrLastModified+"="+modified)
+			} else if provider != apc.GCP {
+				h.Set(cos.HdrLastModified, modified)
+			}
+		}
+		rng := r.Header.Get(cos.HdrRange)
+		if provider == apc.Azure {
+			rng = r.Header.Get("X-Ms-Range")
+		}
+		if checkFill && r.Method == http.MethodGet && ((provider == apc.Azure && rng == "") || (provider == apc.OCI && rng == "bytes=0-19")) {
+			h.Set(cos.HdrETag, `"v1"`)
+			h.Set(cos.HdrContentLength, "20")
+			if provider == apc.OCI {
+				h.Set(cos.HdrContentRange, "bytes 0-19/20")
+				w.WriteHeader(http.StatusPartialContent)
+			}
+			_, _ = io.WriteString(w, "01234567890123456789")
+			return
+		}
+		if r.Method != http.MethodGet || rng != cmn.MakeRangeHdr(offset, 5) {
+			t.Errorf("unexpected %s, range %q", r.Method, rng)
+		}
+		if scenario == "past-end" || scenario == "shrank" || scenario == "ordinary-416" {
+			if provider == apc.Azure {
+				h.Set("x-ms-error-code", "InvalidRange")
+			}
+			if scenario == "shrank" || scenario == "ordinary-416" {
+				h.Set(cos.HdrContentRange, "bytes */10")
+			} else if provider != apc.Azure && provider != apc.GCP {
+				h.Set(cos.HdrContentRange, "bytes */0")
+			}
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		tag := `"v1"`
+		gen := "7"
+		if scenario == "changed-revision" {
+			tag = `"v2"`
+			gen = "8"
+		}
+		if scenario == "weak-etag" {
+			tag = `W/"v1"`
+		}
+		if scenario == "version-id" {
+			h.Set("X-Amz-Version-Id", "v7")
+		}
+		h.Set(cos.HdrETag, tag)
+		switch provider {
+		case apc.GCP:
+			h.Set("X-Goog-Generation", gen)
+			h.Set("X-Goog-Metageneration", "1")
+			if scenario == "metadata-changed" {
+				h.Set("X-Goog-Metageneration", "2")
+			}
+			if scenario == "decompressed" {
+				h.Set("X-Goog-Stored-Content-Encoding", "gzip")
+			}
+		case apc.AIS:
+			if scenario != "no-revision" {
+				h.Set(apc.HdrObjVersion, gen)
+			}
+		case apc.OCI:
+			h.Set(cos.HdrETag, strings.Trim(tag, "\""))
+		}
+		if scenario == "ignored" || scenario == "ignored-zero" {
+			h.Set(cos.HdrContentLength, "20")
+			_, _ = io.WriteString(w, "01234567890123456789")
+			return
+		}
+		if scenario == "overlong" {
+			h.Set(cos.HdrContentRange, "bytes 2-7/20")
+			h.Set(cos.HdrContentLength, "6")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = io.WriteString(w, "234567")
+			return
+		}
+		cr := "bytes 2-6/20"
+		if scenario == "wrong-offset" {
+			cr = "bytes 3-7/20"
+		}
+		h.Set(cos.HdrContentRange, cr)
+		if scenario != "chunked" {
+			h.Set(cos.HdrContentLength, "5")
+		}
+		w.WriteHeader(http.StatusPartialContent)
+		if scenario == "chunked" {
+			w.(http.Flusher).Flush() // prevent net/http from adding a Content-Length
+		}
+		_, _ = io.WriteString(w, "23456")
+	}))
+	t.Cleanup(srv.Close)
+	lom := &core.LOM{ObjName: "object"}
+	lom.Bck().Name, lom.Bck().Provider = "bucket", provider
+	b := rangeTestBackend(t, provider, srv, lom)
+	if checkFill {
+		lom.Bck().Props = &cmn.Bprops{}
+		if oci, ok := b.(*ocibp); ok {
+			oci.mpdThreshold = 20
+		}
+		if offFill {
+			const prior = "Tue, 03 Jan 2006 15:04:05 GMT"
+			if scenario == "off-no-source-time" {
+				lom.SetCustomKey(cos.HdrLastModified, prior)
+			}
+			fill := b.GetObjReader(t.Context(), lom, 0, 0)
+			tassert.CheckFatal(t, fill.Err)
+			defer fill.R.Close()
+			body, err := io.ReadAll(fill.R)
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, string(body) == "01234567890123456789" && reads.Load() == 1, "regular GET: body %q, reads %d", body, reads.Load())
+			got, exists := lom.GetCustomKey(cos.HdrLastModified)
+			if scenario == "off-no-source-time" {
+				tassert.Fatalf(t, exists && got == prior, "stored time changed to %q", got)
+			} else {
+				tassert.Fatalf(t, !exists, "added unexpected source time %q", got)
+			}
+			return
+		}
+		lom.Bck().Props.Features = feat.FirstColdRange
+	}
+	ctx := cmn.WithNoRetry(t.Context())
+	if scenario == "ordinary-416" {
+		if lom.Bprops() == nil {
+			lom.Bck().Props = &cmn.Bprops{}
+		}
+		lom.Bprops().Features = feat.FirstColdRange
+	} else if scenario != "ordinary" {
+		ctx = core.WithFirstColdRange(ctx)
+	}
+	result := b.GetObjReader(ctx, lom, offset, 5, nil)
+	wantMeta := int32(0)
+	if provider == apc.Azure || provider == apc.GCP {
+		wantMeta = 1
+	}
+	if reads.Load() != 1 || metadata.Load() != wantMeta {
+		t.Errorf("GETs %d, metadata calls %d", reads.Load(), metadata.Load())
+	}
+	if scenario == "ordinary-416" {
+		re, typed := errors.AsType[*cos.ErrRangeNotSatisfiable](result.Err)
+		wantTyped := provider != apc.GCP // within the GCS attributes' size, the SDK error is mapped normally
+		tassert.Fatalf(t, result.ErrCode == http.StatusRequestedRangeNotSatisfiable && result.Err != nil && result.R == nil &&
+			typed == wantTyped && (!typed || re.Size() == 0), "unexpected ordinary 416: %+v (%+v)", result, re)
+		return
+	}
+	if scenario == "past-end" || scenario == "shrank" {
+		var want int64 // AWS, OCI and remote AIS explicitly report an empty object
+		if scenario == "shrank" {
+			want = 10
+		} else if provider == apc.Azure || provider == apc.GCP {
+			want = cos.ContentLengthUnknown
+		}
+		re, ok := errors.AsType[*cos.ErrRangeNotSatisfiable](result.Err)
+		tassert.Fatalf(t, result.ErrCode == http.StatusRequestedRangeNotSatisfiable && ok && re.Size() == want, "size for 416: want %d, result %+v (%+v)", want, result, re)
+		return
+	}
+	if scenario == "overlong" {
+		tassert.Fatalf(t, result.ErrCode == http.StatusBadGateway && result.Err != nil &&
+			strings.Contains(result.Err.Error(), "more than the requested range-read length"), "overlong GCP response: %+v", result)
+		return
+	}
+	if provider == apc.GCP && scenario == "ignored" {
+		tassert.Fatalf(t, errors.Is(result.Err, errors.ErrUnsupported) && result.R == nil, "ignored Range: %+v", result)
+		return
+	}
+	tassert.CheckFatal(t, result.Err)
+	if scenario == "ignored" || scenario == "ignored-zero" || gcpFill {
+		tassert.Fatalf(t, result.Range == nil, "%s should fall back: %+v", scenario, result.Range)
+		if result.R != nil {
+			tassert.CheckError(t, result.R.Close())
+		}
+		if gcpFill {
+			fill := b.GetObjReader(t.Context(), lom, 0, 0)
+			tassert.CheckFatal(t, fill.Err)
+			defer fill.R.Close()
+			body, err := io.ReadAll(fill.R)
+			tassert.CheckFatal(t, err)
+			tassert.Fatalf(t, string(body) == "01234567890123456789" && reads.Load() == 2, "regular GET: body %q, reads %d", body, reads.Load())
+		}
+		return
+	}
+	if result.R == nil {
+		t.Fatal("missing legacy reader")
+	}
+	defer result.R.Close()
+	data, err := io.ReadAll(result.R)
+	tassert.CheckFatal(t, err)
+	if string(data) != "23456" || result.Size != 5 {
+		t.Fatalf("legacy data %q size %d", data, result.Size)
+	}
+	if scenario == "ordinary" || (scenario == "weak-etag" && provider == apc.Azure) {
+		if result.Range != nil || result.Pin != (core.ObjPin{}) {
+			t.Fatalf("unexpected range metadata %+v", result.Range)
+		}
+		return
+	}
+	if result.Range == nil {
+		t.Fatal("missing range result")
+	}
+	if scenario == "wrong-offset" || scenario == "changed-revision" || scenario == "metadata-changed" {
+		if result.Range.Err == nil {
+			t.Fatal("accepted invalid range response")
+		}
+		return
+	}
+	if result.Range.Err != nil || result.Range.Attrs.Size != 20 {
+		t.Fatalf("range %+v", result.Range)
+	}
+	wantModified := ""
+	if scenario == "exact" {
+		wantModified = modified
+	}
+	oa := &result.Range.Attrs
+	if scenario == "quoted-etag" || (provider == apc.GCP && scenario == "exact") {
+		tag, ok := oa.GetCustomKey(cmn.ETag)
+		tassert.Fatalf(t, ok && tag == "v1", "GCP ETag %q", tag)
+	}
+	if provider == apc.GCP && scenario == "exact" {
+		want, err := cos.ChecksumBytes([]byte("01234567890123456789"), cos.ChecksumMD5)
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, want.Equal(oa.Checksum()), "expected object MD5 %v, got %v", want, oa.Checksum())
+	}
+	checkAttrs := func(oa *cmn.ObjAttrs) {
+		t.Helper()
+		got, _ := oa.LastModifiedStr()
+		tassert.Errorf(t, got == wantModified, "Last-Modified %q, want %q", got, wantModified)
+		if provider != apc.Azure {
+			return
+		}
+		tassert.Errorf(t, oa.Version() == "v1", "native version %q", oa.Version())
+		_, ok := oa.GetCustomKey(cmn.VersionObjMD)
+		tassert.Errorf(t, !ok, "Azure ETag exposed as S3 version ID")
+	}
+	checkAttrs(oa)
+	if checkFill {
+		fill := b.GetObjReader(t.Context(), lom, 0, 0)
+		tassert.CheckFatal(t, fill.Err)
+		defer fill.R.Close()
+		body, err := io.ReadAll(fill.R)
+		tassert.CheckFatal(t, err)
+		tassert.Fatalf(t, string(body) == "01234567890123456789" && reads.Load() == 2, "fill body %q, GETs %d", body, reads.Load())
+		checkAttrs(lom.ObjAttrs())
+	}
+	if scenario == "version-id" {
+		v, _ := oa.GetCustomKey(cmn.VersionObjMD)
+		tassert.Errorf(t, v == "v7", "S3 version %q", v)
+	}
+	if scenario == "weak-etag" {
+		_, ok := oa.GetCustomKey(cmn.ETag)
+		tassert.Errorf(t, !ok, "weak ETag exposed")
+	}
+}
+
+func newOCIRangeTestBackend(t *testing.T, srv *httptest.Server) *ocibp {
+	t.Helper()
+	client, err := ocios.NewObjectStorageClientWithConfigurationProvider(newTestOCIConfigProvider(t, "us-ashburn-1"))
+	tassert.CheckFatal(t, err)
+	client.Host = srv.URL
+	b := &ocibp{namespace: "namespace", defaultRegion: "us-ashburn-1"}
+	b.clients.Store(b.defaultRegion, &client)
+	return b
+}
+
+func rangeTestBackend(t *testing.T, provider string, srv *httptest.Server, lom *core.LOM) core.Backend {
+	t.Helper()
+	switch provider {
+	case apc.AWS:
+		*lom.Bck() = meta.Bck{Name: "bucket", Provider: apc.AWS, Props: &cmn.Bprops{Extra: cmn.ExtraProps{AWS: cmn.ExtraPropsAWS{CloudRegion: "us-east-1", Profile: "range-metadata-test"}}}}
+		sc := sessConf{profile: "range-metadata-test", region: "us-east-1", endpoint: awsEndpoint(lom.Bck().Bucket())}
+		cli := s3.New(s3.Options{Region: sc.region, BaseEndpoint: aws.String(srv.URL), UsePathStyle: true, HTTPClient: srv.Client(), Credentials: aws.AnonymousCredentials{}})
+		clients.Store(sc._cid(), cli)
+		t.Cleanup(func() { clients.Delete(sc._cid()) })
+		return &s3bp{}
+	case apc.Azure:
+		cred, err := azblob.NewSharedKeyCredential("account", base64.StdEncoding.EncodeToString([]byte("key")))
+		tassert.CheckFatal(t, err)
+		return &azbp{u: srv.URL, creds: cred}
+	case apc.OCI:
+		return newOCIRangeTestBackend(t, srv)
+	case apc.GCP:
+		cli, err := gcsNewClient(t.Context(), []option.ClientOption{option.WithEndpoint(srv.URL + "/storage/v1/"), option.WithoutAuthentication(), option.WithHTTPClient(srv.Client())})
+		tassert.CheckFatal(t, err)
+		t.Cleanup(func() { cli.Close() })
+		b := &gsbp{t: &coremock.TargetMock{}, dfltSess: gcpSess{client: cli}}
+		b.dfltOnce.Do(func() {})
+		return b
+	default:
+		lom.Bck().Ns.UUID = "remote-uuid"
+		return &AISbp{remote: map[string]*remAis{"remote-uuid": {uuid: "remote-uuid", bpL: api.BaseParams{URL: srv.URL, Client: srv.Client()}}}}
 	}
 }

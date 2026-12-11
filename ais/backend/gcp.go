@@ -426,16 +426,28 @@ func (gsbp *gsbp) GetObjReader(ctx context.Context, lom *core.LOM, offset, lengt
 
 	// range read
 	if length > 0 {
+		first := core.IsFirstColdRange(ctx)
 		rc, res.Err = o.NewRangeReader(ctx, offset, length)
 		if res.Err != nil {
 			switch {
-			case offset < 0 || offset >= attrs.Size || length > attrs.Size-offset:
+			// The storage HTTP reader closes an ignored nonzero range and returns this untyped error.
+			case first && res.Err.Error() == "storage: partial request not satisfied":
+				res.Err = fmt.Errorf("%w: %v", errors.ErrUnsupported, res.Err)
+			case !first && (offset < 0 || offset >= attrs.Size || length > attrs.Size-offset):
 				s := fmt.Sprintf("offset=%d,length=%d", offset, length)
 				res.Err = cos.NewErrRangeNotSatisfiable(nil, []string{s}, attrs.Size)
 				res.ErrCode = http.StatusRequestedRangeNotSatisfiable
 			default:
-				res.ErrCode, res.Err = gcpErrorToAISError(res.Err, cloudBck)
-				if res.ErrCode == http.StatusPreconditionFailed {
+				rangeErr := res.Err
+				res.ErrCode, res.Err = gcpErrorToAISError(rangeErr, cloudBck)
+				switch {
+				case first && res.ErrCode == http.StatusRequestedRangeNotSatisfiable:
+					size := int64(cos.ContentLengthUnknown)
+					if e, ok := errors.AsType[*googleapi.Error](rangeErr); ok {
+						size = parseUnsatisfiedSize(e.Header)
+					}
+					res.Err = cos.NewErrRangeNotSatisfiable(res.Err, nil, size)
+				case res.ErrCode == http.StatusPreconditionFailed:
 					res.Err = cos.NewErrPreconditionFailed(res.Err)
 				}
 			}
@@ -443,6 +455,11 @@ func (gsbp *gsbp) GetObjReader(ctx context.Context, lom *core.LOM, offset, lengt
 		}
 		// NOTE: for range reads, use the requested length, not rc.Attrs.Size (which is the full object size)
 		rsize := rc.Remain()
+		if first && (rc.Attrs.Decompressed || (offset == 0 && rc.Attrs.StartOffset == 0 && rsize == rc.Attrs.Size)) {
+			// Transcoding or an ignored Range requires the regular fill path.
+			res.R, res.Size = rc, rsize
+			return res
+		}
 		if rsize < 0 {
 			cmn.CloseRemote(rc, lom, 4, cos.ModBackend)
 			res.Err = errors.New("gcp: returned length is less than 0")
@@ -450,12 +467,45 @@ func (gsbp *gsbp) GetObjReader(ctx context.Context, lom *core.LOM, offset, lengt
 		}
 		if length < rsize {
 			cmn.CloseRemote(rc, lom, 4, cos.ModBackend)
+			if first {
+				res.ErrCode = http.StatusBadGateway
+			}
 			res.Err = errors.New("gcp: returned length is more than the requested range-read length")
 			return res
 		}
-		debug.Assertf(offset+rsize <= attrs.Size, "offset + rsize %d > attrs.Size %d", offset+rsize, attrs.Size)
-		res.Size = rsize
-		res.R = rc
+		res.Size, res.R = rsize, rc
+		if !first {
+			debug.Assertf(offset+rsize <= attrs.Size, "offset + rsize %d > attrs.Size %d", offset+rsize, attrs.Size)
+			return res
+		}
+		// A range can race the preceding Attrs request. Validate against the GET first.
+		ra := &rc.Attrs
+		res.Range = &core.RangeReadInfo{}
+		res.Range.Attrs.Size = ra.Size
+		switch {
+		case ra.Generation != attrs.Generation || ra.Metageneration != attrs.Metageneration:
+			res.Range.Err = cos.NewErrPreconditionFailed(errors.New("gcp: revision changed between Attrs and GET"))
+		case ra.Size != attrs.Size:
+			res.Range.Err = errors.New("gcp: object size differs between Attrs and GET")
+		case ra.StartOffset != offset || offset < 0 || offset >= ra.Size || (rsize != 0 && rsize != min(length, ra.Size-offset)):
+			res.Range.Err = fmt.Errorf("gcp: unexpected range offset %d, size %d, body %d", ra.StartOffset, ra.Size, rsize)
+		case rsize == 0 || ra.Generation <= 0 || ra.Metageneration <= 0:
+			// Remain also reports zero for an unknown body length. Fall back to regular fill.
+			res.Range = nil
+		default:
+			setRangeAttrs(&res, apc.GCP, ra.ContentType, strconv.FormatInt(ra.Generation, 10), rangeETag(attrs.Etag, true))
+			// This generation's object MD5 is independent of the requested range.
+			if len(attrs.MD5) != 0 && attrs.Metadata[gcpChecksumType] == "" {
+				md5, _ := cmn.BackendHelpers.Google.EncodeCksum(attrs.MD5)
+				res.Range.Attrs.SetCksum(cos.ChecksumMD5, md5)
+			}
+			for k, v := range cmn.BackendHelpers.Google.EncodeMetadata(attrs.Metadata) {
+				res.Range.Attrs.SetCustomKey(k, v)
+			}
+			if !attrs.Updated.IsZero() {
+				res.Range.Attrs.SetCustomKey(cos.HdrLastModified, fmtHdrTime(attrs.Updated.UTC()))
+			}
+		}
 		return res
 	}
 

@@ -359,3 +359,27 @@ func TestAISStartMptMetadata(t *testing.T) {
 		t.Fatalf("start: id=%q, err=%v", id, err)
 	}
 }
+
+func TestRangeResponseInterval(t *testing.T) {
+	for _, tc := range []struct {
+		header string
+		size   int64
+		valid  bool
+	}{
+		{"bytes 2-4/5", 3, true}, // requested [2,6], clamped to EOF
+		{"bytes 2-4/5", -1, true},
+		{"bytes 2-3/5", -1, false},
+		{"bytes 2-3/5", 2, false},
+		{"bytes 2-4/5", 5, false},
+		{"bytes 2-5/5", 4, false},
+		{"bytes 2-4/5 trailing", 3, false},
+		{"bytes 2-4/9223372036854775808", 3, false},
+		{"bytes 2-4/*", 3, false},
+		{"bytes 2-1/5", 0, false},
+	} {
+		r := httpRangeInfo(http.StatusPartialContent, tc.header, tc.size, 2, 5)
+		if (r.Err == nil) != tc.valid {
+			t.Errorf("%q body %d: %v", tc.header, tc.size, r.Err)
+		}
+	}
+}
