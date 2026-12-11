@@ -1236,7 +1236,10 @@ func TestFirstRangeTokenWait(t *testing.T) {
 				code := make(chan int, 1)
 				start := time.Now()
 				go func() {
-					_, status, _ := goi.tryFirstRange(bp, tc.offset, length)
+					_, status, err := goi.tryFirstRange(bp, tc.offset, length)
+					if tc.want == http.StatusGatewayTimeout && (!cmn.IsErrRemoteGetTimeout(err) || !strings.Contains(err.Error(), "suffix HEAD probe deadline exceeded")) {
+						t.Errorf("unexpected queued HEAD diagnostic: %v", err)
+					}
 					code <- status
 				}()
 				synctest.Wait()

@@ -231,7 +231,7 @@ func (goi *getOI) firstSuffixHead(ctx context.Context, bp core.Backend) (*cmn.Ob
 			vlabs := map[string]string{stats.VlabBucket: goi.lom.Bck().Cname("")}
 			goi.t.statsT.IncWith(bp.MetricName(stats.GetTimeoutCount), vlabs)
 		}
-		return nil, http.StatusGatewayTimeout, cmn.NewErrRemoteGetTimeout(tout, cmn.XferRenewSize(tout))
+		return nil, http.StatusGatewayTimeout, cmn.NewErrSuffixHeadDeadline()
 	}
 	return oa, code, err
 }

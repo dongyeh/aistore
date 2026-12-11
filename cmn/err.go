@@ -295,9 +295,9 @@ type (
 	// - must not match net.Error or context.DeadlineExceeded
 	// - must not be mistaken for a (benign) client timeout
 	ErrRemoteGetTimeout struct {
-		headCause string
-		tout      time.Duration
-		renewSize int64
+		headMessage string
+		tout        time.Duration
+		renewSize   int64
 	}
 
 	// GET response => client reading slowly or not at all
@@ -1556,6 +1556,11 @@ func NewErrRemoteGetTimeout(tout time.Duration, renewSize int64) *ErrRemoteGetTi
 	return &ErrRemoteGetTimeout{tout: tout, renewSize: renewSize}
 }
 
+// The probe budget covers both backend admission and the HEAD request.
+func NewErrSuffixHeadDeadline() *ErrRemoteGetTimeout {
+	return &ErrRemoteGetTimeout{headMessage: "suffix HEAD probe deadline exceeded"}
+}
+
 // Keep SDK status wrappers and request URLs out of the client-facing diagnostic.
 func NewErrRemoteHeadTimeout(err error) *ErrRemoteGetTimeout {
 	for cause := errors.Unwrap(err); cause != nil; cause = errors.Unwrap(err) {
@@ -1563,15 +1568,15 @@ func NewErrRemoteHeadTimeout(err error) *ErrRemoteGetTimeout {
 	}
 	switch err.Error() {
 	case "net/http: TLS handshake timeout", "context deadline exceeded", "i/o timeout":
-		return &ErrRemoteGetTimeout{headCause: err.Error()}
+		return &ErrRemoteGetTimeout{headMessage: "remote HEAD: " + err.Error()}
 	default:
-		return &ErrRemoteGetTimeout{headCause: "HTTP transport timeout"}
+		return &ErrRemoteGetTimeout{headMessage: "remote HEAD: HTTP transport timeout"}
 	}
 }
 
 func (e *ErrRemoteGetTimeout) Error() string {
-	if e.headCause != "" {
-		return "remote HEAD: " + e.headCause
+	if e.headMessage != "" {
+		return e.headMessage
 	}
 	return fmt.Sprintf("remote GET timeout: received less than %s in %v (timeout.send_file_time)",
 		cos.IEC(e.renewSize, 1), e.tout)
