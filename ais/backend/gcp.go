@@ -495,9 +495,9 @@ func (gsbp *gsbp) GetObjReader(ctx context.Context, lom *core.LOM, offset, lengt
 		default:
 			setRangeAttrs(&res, apc.GCP, ra.ContentType, strconv.FormatInt(ra.Generation, 10), rangeETag(attrs.Etag, true))
 			// This generation's object MD5 is independent of the requested range.
+			digest := gcpSetDigests(&res.Range.Attrs, attrs)
 			if len(attrs.MD5) != 0 && attrs.Metadata[gcpChecksumType] == "" {
-				md5, _ := cmn.BackendHelpers.Google.EncodeCksum(attrs.MD5)
-				res.Range.Attrs.SetCksum(cos.ChecksumMD5, md5)
+				res.Range.Attrs.Cksum = digest
 			}
 			for k, v := range cmn.BackendHelpers.Google.EncodeMetadata(attrs.Metadata) {
 				res.Range.Attrs.SetCustomKey(k, v)
@@ -542,22 +542,29 @@ func (gsbp *gsbp) GetObjReader(ctx context.Context, lom *core.LOM, offset, lengt
 	return res
 }
 
+// GCS exposes whole-object digests as custom metadata on both full and ranged reads.
+func gcpSetDigests(oa *cmn.ObjAttrs, attrs *storage.ObjectAttrs) (expCksum *cos.Cksum) {
+	h := cmn.BackendHelpers.Google
+	if v, ok := h.EncodeCksum(attrs.MD5); ok {
+		oa.SetCustomKey(cmn.MD5ObjMD, v)
+		expCksum = cos.NewCksum(cos.ChecksumMD5, v)
+	}
+	if v, ok := h.EncodeCksum(attrs.CRC32C); ok {
+		oa.SetCustomKey(cmn.CRC32CObjMD, v)
+		if expCksum == nil {
+			expCksum = cos.NewCksum(cos.ChecksumCRC32C, v)
+		}
+	}
+	return expCksum
+}
+
 func gcpSetCustom(lom *core.LOM, attrs *storage.ObjectAttrs) (expCksum *cos.Cksum) {
 	h := cmn.BackendHelpers.Google
 	if v, ok := h.EncodeVersion(attrs.Generation); ok {
 		lom.SetVersion(v)
 		lom.SetCustomKey(cmn.VersionObjMD, v)
 	}
-	if v, ok := h.EncodeCksum(attrs.MD5); ok {
-		lom.SetCustomKey(cmn.MD5ObjMD, v)
-		expCksum = cos.NewCksum(cos.ChecksumMD5, v)
-	}
-	if v, ok := h.EncodeCksum(attrs.CRC32C); ok {
-		lom.SetCustomKey(cmn.CRC32CObjMD, v)
-		if expCksum == nil {
-			expCksum = cos.NewCksum(cos.ChecksumCRC32C, v)
-		}
-	}
+	expCksum = gcpSetDigests(lom.ObjAttrs(), attrs)
 	if v, ok := h.EncodeETag(attrs.Etag); ok {
 		lom.SetCustomKey(cmn.ETag, v)
 	}

@@ -1719,6 +1719,7 @@ func testBackendRangeMetadata(t *testing.T, provider, scenario string) {
 			if scenario == "exact" {
 				attrs["updated"] = "2006-01-02T15:04:05Z"
 				attrs["md5Hash"] = "vkl8IWjjdPQUo1HEk3nAGg=="
+				attrs["crc32c"] = "Cl9Enw=="
 			}
 			_ = json.NewEncoder(w).Encode(attrs)
 			return
@@ -1756,7 +1757,7 @@ func testBackendRangeMetadata(t *testing.T, provider, scenario string) {
 		}
 		if scenario == "past-end" || scenario == "shrank" || scenario == "ordinary-416" {
 			if provider == apc.Azure {
-				h.Set("x-ms-error-code", "InvalidRange")
+				h.Set("X-Ms-Error-Code", "InvalidRange")
 			}
 			if scenario == "shrank" || scenario == "ordinary-416" {
 				h.Set(cos.HdrContentRange, "bytes */10")
@@ -1952,6 +1953,10 @@ func testBackendRangeMetadata(t *testing.T, provider, scenario string) {
 		want, err := cos.ChecksumBytes([]byte("01234567890123456789"), cos.ChecksumMD5)
 		tassert.CheckFatal(t, err)
 		tassert.Fatalf(t, want.Equal(oa.Checksum()), "expected object MD5 %v, got %v", want, oa.Checksum())
+		md5, ok := oa.GetCustomKey(cmn.MD5ObjMD)
+		tassert.Fatalf(t, ok && md5 == want.Value(), "custom MD5 %q", md5)
+		crc, ok := oa.GetCustomKey(cmn.CRC32CObjMD)
+		tassert.Fatalf(t, ok && crc == "Cl9Enw==", "custom CRC32C %q", crc)
 	}
 	checkAttrs := func(oa *cmn.ObjAttrs) {
 		t.Helper()
